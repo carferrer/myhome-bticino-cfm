@@ -60,6 +60,32 @@ async def test_cancelled_handshake_closes_socket():
 
 
 @pytest.mark.asyncio
+async def test_stalled_handshake_has_a_deadline_and_closes():
+    session, reader, writer = make_session()
+    timeout = asyncio.timeout
+    async def stalled():
+        await asyncio.Event().wait()
+    with patch.object(connection.asyncio, "open_connection", AsyncMock(return_value=(reader, writer))), patch.object(session, "_negotiate", stalled), patch.object(connection.asyncio, "timeout", side_effect=lambda seconds: timeout(0.01 if seconds == 10 else seconds)):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(session.connect(), 1)
+    writer.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stalled_ack_has_a_deadline_without_replaying():
+    session, reader, writer = make_session(connection.OWNCommandSession)
+    session._stream_reader, session._stream_writer = reader, writer
+    timeout = asyncio.timeout
+    async def stalled(*args):
+        await asyncio.Event().wait()
+    reader.readuntil.side_effect = stalled
+    with patch.object(connection.asyncio, "timeout", side_effect=lambda seconds: timeout(0.01)):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(session.send("*1*1*11##"), 1)
+    writer.write.assert_called_once_with(b"*1*1*11##")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("result,delays", [
     (None, [1, 2, 4, 8, 16, 32, 60, 60]),
     ({"Success": False, "Message": "password_error"}, [60] * 8),

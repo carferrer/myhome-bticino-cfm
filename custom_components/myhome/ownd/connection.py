@@ -180,7 +180,7 @@ class OWNSession:
 
         self._gateway = gateway
         self._type = connection_type.lower()
-        self._logger = logger
+        self._logger = logger if logger is not None else logging.getLogger(__name__)
 
         # annotations for stream reader/writer:
         self._stream_reader: asyncio.StreamReader
