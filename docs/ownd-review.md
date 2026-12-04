@@ -19,7 +19,7 @@ Los cambios se mantienen aquí y no requieren instalar `carferrer/myhome-OWNd`.
 | Analizador | Se inicializan las propiedades de señalización, se corrigen las llamadas a sus predicados y se rechazan cargas incompletas sin interrumpir el receptor. También se protege la entrada directa del servicio de mensajes. Se conservan WHAT y DIMENSION cuando valen cero. |
 | Iluminación y CEN | Las notificaciones sin estado de encendido no cambian la luz. Se admiten respuestas de brillo sin transición. Las propiedades de CEN no intentan convertir el estado ausente de una pulsación. |
 | Climatización | Se interpreta el signo de las temperaturas, se conserva la actividad si cualquiera de las válvulas está activa, se tolera la ausencia del parámetro opcional de actuador y se valida humedad/velocidad. |
-| Energía | Se corrige el tipo del mes, la captura de parámetros de las consultas, la duplicación de `#0` y los cálculos de fechas bisiestas. Se validan horas, meses, años y duración; se descartan consultas horarias futuras o fuera del intervalo admitido. |
+| Energía | Se corrige el tipo del mes, la captura de parámetros de las consultas, la duplicación de `#0` y los cálculos de fechas bisiestas. Las consultas y respuestas diarias distinguen año natural actual y anterior según WHO 18, sin desplazar diciembre otro año hacia atrás. Se rechazan fechas imposibles sin crear eventos parciales. Se validan horas, meses, años y duración; se descartan consultas horarias futuras o fuera del intervalo admitido. |
 | Reloj | La fecha y hora se calculan directamente en la zona solicitada, incluidos horario de verano y cruce de medianoche. Los desplazamientos de fracciones de hora se rechazan porque el formato utilizado solo representa horas enteras. |
 | Comandos | Se validan brillo, posición, transición, duración y modo; se normalizan direcciones numéricas de climatización y cámaras. Se corrige la trama de recepción de vídeo WHO 7, incluido el asterisco final documentado. |
 
@@ -52,7 +52,7 @@ límites de recursos. Se ejercitan todas las familias de eventos implementadas,
 sus propiedades, comandos con tramas esperadas, años bisiestos, cambios de zona
 y 500 mutaciones deterministas de una trama de consumo.
 
-La medición local de esta revisión cubre el 88% de las sentencias de OWNd;
+La medición local de esta revisión cubre el 89% de las sentencias de OWNd;
 el informe de cobertura se recalcula en cada ejecución de la matriz de HA.
 Las pruebas usan flujos y transportes simulados. No prueban todos los modelos
 y firmwares físicos ni demuestran ausencia de cualquier defecto. No se ha

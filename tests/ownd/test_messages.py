@@ -121,7 +121,7 @@ def test_leap_year_history_and_future_requests():
         assert event.daily_consumption["date"] == NextYear(2024, 2, 29)
 
 
-@pytest.mark.parametrize("month,year,dimension", [(1, 2025, 513), (12, 2024, 513), (1, 2024, 514), (12, 2023, 514)])
+@pytest.mark.parametrize("month,year,dimension", [(1, 2025, 513), (12, 2025, 513), (1, 2024, 514), (12, 2024, 514)])
 def test_energy_history_infers_year(month, year, dimension):
     with patch.object(m.datetime, "date", NextYear):
         event = m.OWNMessage.parse(f"*#18*51*{dimension}#{month}*1*42##")
@@ -206,3 +206,21 @@ def test_numeric_reports_can_have_leading_zeroes():
     assert humidity.main_humidity == 60
     event = m.OWNMessage.parse("*#18*51*511#1#1*01*100##")
     assert event.hourly_consumption["value"] == 100
+
+
+@pytest.mark.parametrize("year,month,what", [(2025, 1, 59), (2025, 2, 59), (2024, 1, 510), (2024, 2, 510), (2024, 12, 510), (2023, 12, None), (2025, 3, None)])
+def test_daily_query_uses_calendar_year(year, month, what):
+    with patch.object(m.datetime, "date", NextYear):
+        command = m.OWNEnergyCommand.get_daily_consumption("51", year, month)
+    if what is None:
+        assert command is None
+    else:
+        assert str(command) == f"*18*{what}#{month}*51##"
+
+
+def test_daily_history_rejects_bad_dates_without_partial_event():
+    with patch.object(m.datetime, "date", NextYear):
+        assert m.OWNMessage.parse("*#18*51*513#2*29*100##") is None
+        assert m.OWNMessage.parse("*#18*51*514#2*30*100##") is None
+        event = m.OWNMessage.parse("*#18*51*514#2*29*100##")
+    assert event.daily_consumption == {"date": datetime.date(2024, 2, 29), "value": 100}

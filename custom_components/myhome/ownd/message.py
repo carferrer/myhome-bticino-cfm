@@ -1440,37 +1440,12 @@ class OWNEnergyEvent(OWNEvent):
                     self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._daily_consumption['value']} Wh for {self._daily_consumption['date']}."  # pylint: disable=line-too-long
             elif self._dimension == 513 or self._dimension == 514:
                 _now = datetime.date.today()
-                _raw_message_date = datetime.date(
-                    _now.year, int(self._dimension_param[0]), 1
+                # WHO 18 defines 513 as this calendar year and 514 as last year.
+                _message_date = datetime.date(
+                    _now.year - (self._dimension == 514),
+                    int(self._dimension_param[0]),
+                    int(self._dimension_value[0]),
                 )
-                try:
-                    if self._dimension == 513 and _raw_message_date > _now:
-                        _message_date = datetime.date(
-                            _now.year - 1,
-                            int(self._dimension_param[0]),
-                            int(self._dimension_value[0]),
-                        )
-                    elif self._dimension == 514:
-                        if _raw_message_date > _now:
-                            _message_date = datetime.date(
-                                _now.year - 2,
-                                int(self._dimension_param[0]),
-                                int(self._dimension_value[0]),
-                            )
-                        else:
-                            _message_date = datetime.date(
-                                _now.year - 1,
-                                int(self._dimension_param[0]),
-                                int(self._dimension_value[0]),
-                            )
-                    else:
-                        _message_date = datetime.date(
-                            _now.year,
-                            int(self._dimension_param[0]),
-                            int(self._dimension_value[0]),
-                        )
-                except ValueError:
-                    return None
                 self._type = MESSAGE_TYPE_DAILY_CONSUMPTION
                 self._daily_consumption["date"] = _message_date
                 self._daily_consumption["value"] = int(self._dimension_value[1])
@@ -2083,15 +2058,15 @@ class OWNEnergyCommand(OWNCommand):
     @classmethod
     def get_daily_consumption(cls, where, year, month):
         where = _energy_where(where)
+        year = _integer(year, 2000, 2099, "year")
+        month = _integer(month, 1, 12, "month")
         today = datetime.date.today()
-        one_year_ago = today - relativedelta(years=1)
-        two_year_ago = today - relativedelta(years=2)
         target = datetime.date(year=year, month=month, day=1)
         if target > today:
             return None
-        elif target > one_year_ago:
+        elif year == today.year:
             message = cls(f"*18*59#{month}*{where}##")
-        elif target > two_year_ago:
+        elif year == today.year - 1:
             message = cls(f"*18*510#{month}*{where}##")
         else:
             return None
