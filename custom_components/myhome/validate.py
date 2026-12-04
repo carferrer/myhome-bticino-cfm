@@ -161,11 +161,11 @@ class BusInterface(object):
         self.msg = msg
 
     def __call__(self, v):
-        if type(v) == str and v.isdigit() and len(v) == 1:
-            if int(v) > 15:
-                raise Invalid(f"Invalid Bus Interface number {v}, it must be between 00 and 15.")
-        elif v is not None:
-            raise Invalid(f"Invalid Bus Interface number {v}, it must be a string of 2 digits.")
+        if v is not None and not (
+            isinstance(v, str) and v.isascii() and v.isdigit()
+            and 1 <= len(v) <= 2 and 0 <= int(v) <= 15
+        ):
+            raise Invalid(f"Invalid Bus Interface number {v}, it must be between 00 and 15.")
         return v
 
     def __repr__(self):

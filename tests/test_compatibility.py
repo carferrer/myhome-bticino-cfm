@@ -45,7 +45,7 @@ async def test_options_saved_together_before_reload(tmp_path):
     flow.hass = Mock()
     flow.hass.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
     flow.hass.config_entries.async_get_known_entry.return_value = entry
-    flow._config_entry_id = entry.entry_id
+    flow.handler = entry.entry_id
     flow.async_create_entry = Mock(return_value={"type": "create_entry"})
     await flow.async_step_user({
         "address": "192.0.2.2", "password": "new", CONF_FILE_PATH: str(config_path),
@@ -181,3 +181,70 @@ async def test_unload_respects_platform_failure_and_other_gateways(success):
     assert (MAC in hass.data[DOMAIN]) is (not success)
     hass.services.async_remove.assert_not_called()
     assert handler.close_listener.await_count == int(success)
+
+
+def test_disabled_entities_are_kept_without_runtime_instances():
+    configured = validate.config_schema({"test": {"mac": MAC,
+        "light": {"lamp": {"where": "11", "name": "Lamp"}},
+        "binary_sensor": {"door": {"where": "31", "name": "Door", "class": "door"}},
+        "sensor": {"temperature": {"where": "2", "name": "Temperature", "class": "temperature"}},
+    }})
+    ids = myhome.configured_entity_ids(MAC, configured[MAC][CONF_PLATFORMS])
+    assert ids == {f"{MAC}-{suffix}" for suffix in [
+        "1-11", "1-11-disable", "1-11-enable", "25-31-door", "4-2-temperature",
+    ]}
+
+
+@pytest.mark.parametrize("interface", ["0", "1", "9", "00", "10", "15"])
+def test_bus_interface_accepts_full_documented_range(interface):
+    assert validate.BusInterface()(interface) == interface
+
+
+@pytest.mark.parametrize("interface", ["16", "-1", "1.5", "000", "x"])
+def test_bus_interface_rejects_invalid_values(interface):
+    with pytest.raises(validate.Invalid):
+        validate.BusInterface()(interface)
+
+
+@pytest.mark.asyncio
+async def test_switch_status_keeps_bus_interface():
+    from custom_components.myhome.switch import MyHOMESwitch
+    switch = MyHOMESwitch.__new__(MyHOMESwitch)
+    switch._where = "11"
+    switch._full_where = "11#4#10"
+    switch._gateway_handler = SimpleNamespace(send_status_request=AsyncMock())
+    await switch.async_update()
+    command = switch._gateway_handler.send_status_request.call_args.args[0]
+    assert "11#4#10" in str(command)
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_brightness_preset_does_not_stop_listener():
+    from OWNd.message import OWNLightingEvent
+    handler = make_handler()
+    message = Mock(spec=OWNLightingEvent)
+    message.is_translation = False
+    message.is_general = message.is_area = message.is_group = False
+    message.brightness_preset = True
+    message.entity = "1-11"
+    async def next_message():
+        handler._terminate_listener = True
+        return message
+    session = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), get_next=next_message)
+    with patch.object(gateway, "OWNEventSession", return_value=session):
+        await handler.listening_loop()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_gateway_oserror_becomes_retryable_entry_error():
+    from homeassistant.exceptions import ConfigEntryNotReady
+    hass = Mock()
+    hass.data = {DOMAIN: {}}
+    hass.async_add_executor_job = AsyncMock(return_value={"test": {"mac": MAC}})
+    entry = SimpleNamespace(data={CONF_MAC: MAC}, options={}, unique_id=MAC)
+    handler = SimpleNamespace(test=AsyncMock(side_effect=OSError), gateway=SimpleNamespace(host="192.0.2.1"))
+    with patch.object(myhome, "MyHOMEGatewayHandler", return_value=handler):
+        with pytest.raises(ConfigEntryNotReady, match="192.0.2.1"):
+            await myhome.async_setup_entry(hass, entry)
+    assert CONF_ENTITY not in hass.data[DOMAIN][MAC]

@@ -258,11 +258,13 @@ class MyHOMEGatewayHandler:
                                 )
                         if not is_event:
                             if isinstance(message, OWNLightingEvent) and message.brightness_preset:
-                                if isinstance(
-                                    self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS][LIGHT][message.entity][CONF_ENTITIES][LIGHT],
-                                    MyHOMEEntity,
-                                ):
-                                    await self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS][LIGHT][message.entity][CONF_ENTITIES][LIGHT].async_update()
+                                light = (
+                                    self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS]
+                                    .get(LIGHT, {}).get(message.entity, {})
+                                    .get(CONF_ENTITIES, {}).get(LIGHT)
+                                )
+                                if isinstance(light, MyHOMEEntity):
+                                    await light.async_update()
                             else:
                                 for _platform in self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS]:
                                     if _platform != BUTTON and message.entity in self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS][_platform]:

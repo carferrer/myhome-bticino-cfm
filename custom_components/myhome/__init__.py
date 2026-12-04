@@ -19,6 +19,7 @@ from .const import (
     CONF_WORKER_COUNT,
     CONF_FILE_PATH,
     CONF_GENERATE_EVENTS,
+    CONF_DEVICE_CLASS,
     DOMAIN,
     LOGGER,
 )
@@ -27,6 +28,26 @@ from .gateway import MyHOMEGatewayHandler
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ["light", "switch", "cover", "climate", "binary_sensor", "sensor"]
+
+
+def configured_entity_ids(mac, platforms):
+    """Include configured entities even when HA has disabled their runtime objects."""
+    result = set()
+    for platform, devices in platforms.items():
+        for device_id, config in devices.items():
+            if platform == "button":
+                suffixes = ["disable", "enable"]
+            elif platform == "sensor" and config[CONF_DEVICE_CLASS] in ("power", "energy"):
+                suffixes = ["daily-energy", "monthly-energy", "total-energy"]
+                if config[CONF_DEVICE_CLASS] == "power":
+                    suffixes.append("power")
+            elif platform in ("sensor", "binary_sensor"):
+                suffixes = [config[CONF_DEVICE_CLASS]]
+            else:
+                suffixes = [None]
+            for suffix in suffixes:
+                result.add(f"{mac}-{device_id}-{suffix}" if suffix else f"{mac}-{device_id}")
+    return result
 
 
 async def async_setup(hass, config):
@@ -163,23 +184,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         for device_entry in dr.async_entries_for_config_entry(device_registry, entry.entry_id)
     ]
 
-    configured_entities = []
-
-    for _platform in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS].keys():
-        for _device in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS][
-            _platform
-        ].keys():
-            for _entity_name in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS][
-                _platform
-            ][_device][CONF_ENTITIES]:
-                if _entity_name != _platform:
-                    configured_entities.append(
-                        f"{entry.data[CONF_MAC]}-{_device}-{_entity_name}"
-                    )  # extrapolating _attr_unique_id out of the entity's place in the config data structure
-                else:
-                    configured_entities.append(
-                        f"{entry.data[CONF_MAC]}-{_device}"
-                    )  # extrapolating _attr_unique_id out of the entity's place in the config data structure
+    configured_entities = configured_entity_ids(
+        entry.data[CONF_MAC], hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS]
+    )
 
     for entity_entry in entity_entries:
         if entity_entry.unique_id in configured_entities:
