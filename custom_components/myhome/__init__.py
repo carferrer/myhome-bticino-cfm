@@ -2,7 +2,7 @@
 
 from homeassistant.util.yaml import load_yaml
 
-from OWNd.message import OWNCommand, OWNGatewayCommand
+from .ownd.message import OWNCommand, OWNGatewayCommand
 
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -107,7 +107,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         tests_results = await hass.data[DOMAIN][entry.data[CONF_MAC]][
             CONF_ENTITY
         ].test()
-    except OSError as ose:
+    except (OSError, EOFError) as ose:
         _gateway_handler = hass.data[DOMAIN][entry.data[CONF_MAC]].pop(CONF_ENTITY)
         _host = _gateway_handler.gateway.host
         raise ConfigEntryNotReady(

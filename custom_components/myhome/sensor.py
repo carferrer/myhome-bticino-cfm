@@ -26,7 +26,7 @@ from homeassistant.const import (
 )
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
-from OWNd.message import (
+from .ownd.message import (
     MESSAGE_TYPE_ACTIVE_POWER,
     MESSAGE_TYPE_CURRENT_DAY_CONSUMPTION,
     MESSAGE_TYPE_CURRENT_MONTH_CONSUMPTION,
@@ -61,6 +61,8 @@ SCAN_INTERVAL = timedelta(seconds=60)
 SERVICE_SEND_INSTANT_POWER = "start_sending_instant_power"
 
 ATTR_DURATION = "duration"
+DEFAULT_POWER_DURATION = 60
+POWER_DURATION_SCHEMA = {Optional(ATTR_DURATION, default=DEFAULT_POWER_DURATION): All(Coerce(int), Range(min=1, max=255))}
 ATTR_DATE = "date"
 ATTR_MONTH = "month"
 ATTR_DAY = "day"
@@ -185,7 +187,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
         platform.async_register_entity_service(
             SERVICE_SEND_INSTANT_POWER,
-            {Optional(ATTR_DURATION): All(Coerce(int), Range(min=1, max=255))},
+            POWER_DURATION_SCHEMA,
             "start_sending_instant_power",
         )
 
@@ -285,7 +287,7 @@ class MyHOMEPowerSensor(MyHOMEEntity, SensorEntity):
         self._attr_native_value = message.active_power
         self.async_schedule_update_ha_state()
 
-    async def start_sending_instant_power(self, duration):
+    async def start_sending_instant_power(self, duration=DEFAULT_POWER_DURATION):
         """Request automatic instant power."""
         await self._gateway_handler.send(
             OWNEnergyCommand.start_sending_instant_power(self._where, duration)

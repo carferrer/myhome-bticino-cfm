@@ -220,6 +220,11 @@ class MyHomeDeviceSchema(Schema):
                 )
                 _rekeyed_data[_new_key] = data[device]
             elif CONF_ZONE in data[device]:
+                if data[device][CONF_FAN_SUPPORT]:
+                    zone = data[device][CONF_ZONE]
+                    match = re.fullmatch(r"(?:#0#|#)?(\d{1,2})", zone)
+                    if match is None or not 1 <= int(match.group(1)) <= 99:
+                        raise Invalid("fan:true requires a zone between 1 and 99")
                 _new_key = f"{data[device][CONF_WHO]}-{data[device][CONF_ZONE]}"
                 data[device][CONF_ZONE] = f"#0#{data[device][CONF_ZONE]}" if data[device][CONF_CENTRAL] and data[device][CONF_ZONE] != "#0" else data[device][CONF_ZONE]
                 data[device][CONF_NAME] = (
@@ -350,7 +355,7 @@ binary_sensor_schema = MyHomeDeviceSchema(
             Required(CONF_NAME): str,
             Optional(CONF_ENTITY_NAME): str,
             Optional(CONF_INVERTED, default=False): Boolean(),
-            Optional(CONF_DEVICE_CLASS): In(
+            Required(CONF_DEVICE_CLASS): In(
                 [
                     BinarySensorDeviceClass.BATTERY,
                     BinarySensorDeviceClass.BATTERY_CHARGING,

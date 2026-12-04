@@ -28,8 +28,8 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.components.climate import DOMAIN as CLIMATE
 
-from OWNd.connection import OWNSession, OWNEventSession, OWNCommandSession, OWNGateway
-from OWNd.message import (
+from .ownd.connection import OWNSession, OWNEventSession, OWNCommandSession, OWNGateway
+from .ownd.message import (
     OWNMessage,
     OWNLightingEvent,
     OWNLightingCommand,
@@ -130,6 +130,24 @@ class MyHOMEGatewayHandler:
     async def test(self) -> Dict:
         return await OWNSession(gateway=self.gateway, logger=LOGGER).test_connection()
 
+    async def _connect_session(self, session):
+        """Reconnect with bounded exponential backoff; cancellation stops retries."""
+        delay = 1
+        while True:
+            try:
+                result = await session.connect()
+                if isinstance(result, dict) and result.get("Success") is True:
+                    return
+                reason = result.get("Message", "cannot_connect") if isinstance(result, dict) else "cannot_connect"
+                if reason in ("password_error", "password_required", "password_retry"):
+                    delay = 60
+            except (OSError, EOFError) as err:
+                reason = type(err).__name__
+            await self._close_session(session)
+            LOGGER.warning("%s Session unavailable (%s); retrying in %s seconds", self.log_id, reason, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
     async def listening_loop(self):
         self._terminate_listener = False
 
@@ -137,11 +155,25 @@ class MyHOMEGatewayHandler:
 
         _event_session = OWNEventSession(gateway=self.gateway, logger=LOGGER)
         try:
-            await _event_session.connect()
+            await self._connect_session(_event_session)
             self.is_connected = True
+            retry_delay = 1
 
             while not self._terminate_listener:
-                message = await _event_session.get_next()
+                try:
+                    message = await _event_session.get_next()
+                    if message is None:
+                        raise ConnectionError("Event session returned no frame")
+                except (OSError, EOFError):
+                    self.is_connected = False
+                    await self._close_session(_event_session)
+                    LOGGER.warning("%s Event connection lost; reconnecting in %s seconds", self.log_id, retry_delay)
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 60)
+                    await self._connect_session(_event_session)
+                    self.is_connected = True
+                    continue
+                retry_delay = 1
                 LOGGER.debug("%s Message received: `%s`", self.log_id, message)
 
                 if self.generate_events:
@@ -374,9 +406,13 @@ class MyHOMEGatewayHandler:
 
         _command_session = OWNCommandSession(gateway=self.gateway, logger=LOGGER)
         try:
-            await _command_session.connect()
+            await self._connect_session(_command_session)
+            connected = True
 
             while not self._terminate_sender:
+                if not connected:
+                    await self._connect_session(_command_session)
+                    connected = True
                 task = await self.send_buffer.get()
                 LOGGER.debug(
                     "%s Message `%s` was successfully unqueued by worker %s.",
@@ -386,6 +422,12 @@ class MyHOMEGatewayHandler:
                 )
                 try:
                     await _command_session.send(message=task["message"], is_status_request=task["is_status_request"])
+                except (OSError, EOFError, ValueError, UnicodeError) as err:
+                    # The gateway may have executed the command before the ACK was
+                    # lost. Do not replay it; reconnect for subsequent commands.
+                    connected = False
+                    await self._close_session(_command_session)
+                    LOGGER.warning("%s Command outcome unknown (%s); reconnecting without replay", self.log_id, type(err).__name__)
                 finally:
                     self.send_buffer.task_done()
         finally:

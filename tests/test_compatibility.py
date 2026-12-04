@@ -138,7 +138,8 @@ async def test_unload_cancels_blocked_workers_and_closes_sockets():
         await asyncio.Event().wait()
     async def connect_command():
         command_started.set()
-    event_session = SimpleNamespace(connect=AsyncMock(), get_next=read_message, close=AsyncMock())
+        return {"Success": True}
+    event_session = SimpleNamespace(connect=AsyncMock(return_value={"Success": True}), get_next=read_message, close=AsyncMock())
     command_session = SimpleNamespace(connect=connect_command, close=AsyncMock())
     with patch.object(gateway, "OWNEventSession", return_value=event_session), patch.object(gateway, "OWNCommandSession", return_value=command_session):
         listener = handler.listening_worker = asyncio.create_task(handler.listening_loop())
@@ -157,7 +158,7 @@ async def test_unload_cancels_blocked_workers_and_closes_sockets():
 @pytest.mark.asyncio
 async def test_sender_completes_queue_and_debug_logging(caplog):
     handler = make_handler()
-    session = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), send=AsyncMock())
+    session = SimpleNamespace(connect=AsyncMock(return_value={"Success": True}), close=AsyncMock(), send=AsyncMock())
     caplog.set_level("DEBUG", logger="custom_components.myhome")
     with patch.object(gateway, "OWNCommandSession", return_value=session):
         sender = asyncio.create_task(handler.sending_loop(0))
@@ -220,7 +221,7 @@ async def test_switch_status_keeps_bus_interface():
 
 @pytest.mark.asyncio
 async def test_unconfigured_brightness_preset_does_not_stop_listener():
-    from OWNd.message import OWNLightingEvent
+    from custom_components.myhome.ownd.message import OWNLightingEvent
     handler = make_handler()
     message = Mock(spec=OWNLightingEvent)
     message.is_translation = False
@@ -230,7 +231,7 @@ async def test_unconfigured_brightness_preset_does_not_stop_listener():
     async def next_message():
         handler._terminate_listener = True
         return message
-    session = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), get_next=next_message)
+    session = SimpleNamespace(connect=AsyncMock(return_value={"Success": True}), close=AsyncMock(), get_next=next_message)
     with patch.object(gateway, "OWNEventSession", return_value=session):
         await handler.listening_loop()
     session.close.assert_awaited_once()

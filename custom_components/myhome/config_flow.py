@@ -30,8 +30,8 @@ from homeassistant.const import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
-from OWNd.connection import OWNGateway, OWNSession
-from OWNd.discovery import find_gateways
+from .ownd.connection import OWNGateway, OWNSession
+from .ownd.discovery import find_gateways
 
 from .const import (
     CONF_ADDRESS,
@@ -232,7 +232,10 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
         )
 
         test_session = OWNSession(gateway=gateway, logger=LOGGER)
-        test_result = await test_session.test_connection()
+        try:
+            test_result = await test_session.test_connection()
+        except (OSError, EOFError):
+            return self.async_abort(reason="cannot_connect")
 
         if test_result["Success"]:
             _new_entry_data = {
