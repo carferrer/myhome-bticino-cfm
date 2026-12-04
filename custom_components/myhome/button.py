@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
+from homeassistant.core import callback
 from homeassistant.components.button import (
     DOMAIN as PLATFORM,
     ButtonEntity,
@@ -140,6 +141,11 @@ class DisableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         if self._interface is not None:
             self._attr_extra_state_attributes["Int"] = self._interface
 
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
+
     async def async_added_to_hass(self):
         """When entity is added to hass."""
         self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][
@@ -208,6 +214,11 @@ class EnableCommandButtonEntity(ButtonEntity, MyHOMEEntity):
         }
         if self._interface is not None:
             self._attr_extra_state_attributes["Int"] = self._interface
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""

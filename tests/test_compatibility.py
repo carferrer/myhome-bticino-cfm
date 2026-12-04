@@ -111,7 +111,7 @@ def test_entity_links_to_gateway_with_config_entry_identifier():
     with patch("homeassistant.helpers.device_registry.async_get", return_value=registry):
         entity = MyHOMEEntity(Mock(), "Lamp", "light", "1-11", "1", "11", None, None, handler)
     registry.async_get_device_by_identifier.assert_called_once_with((DOMAIN, MAC), "entry-1")
-    assert entity.device_info["via_device_id"] == "gateway-device"
+    assert entity.device_info.via_device_id == "gateway-device"
 
 
 def make_handler():

@@ -24,7 +24,7 @@ from homeassistant.const import (
     UnitOfEnergy,
     UnitOfTemperature,
 )
-from homeassistant.helpers import entity_platform
+from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from .ownd.message import (
     MESSAGE_TYPE_ACTIVE_POWER,
@@ -76,7 +76,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     _configured_sensors = hass.data[DOMAIN][config_entry.data[CONF_MAC]][
         CONF_PLATFORMS
     ][PLATFORM]
-    _power_devices_configured = False
 
     for _sensor in _configured_sensors.keys():
         if (
@@ -92,8 +91,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 _configured_sensors[_sensor][CONF_DEVICE_CLASS]
                 == SensorDeviceClass.POWER
             ):
-                _power_devices_configured = True
-
                 ent_reg = er.async_get(hass)
                 existing_entity_id = ent_reg.async_get_entity_id(
                     "sensor", DOMAIN, _sensor
@@ -182,15 +179,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 )
             )
 
-    if _power_devices_configured:
-        platform = entity_platform.current_platform.get()
-
-        platform.async_register_entity_service(
-            SERVICE_SEND_INSTANT_POWER,
-            POWER_DURATION_SCHEMA,
-            "start_sending_instant_power",
-        )
-
     async_add_entities(_sensors)
 
 
@@ -247,6 +235,11 @@ class MyHOMEPowerSensor(MyHOMEEntity, SensorEntity):
         self._attr_extra_state_attributes = {
             "Sensor": f"({self._where[0]}){self._where[1:]}"
         }
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""
@@ -343,6 +336,11 @@ class MyHOMEEnergySensor(MyHOMEEntity, SensorEntity):
         self._attr_extra_state_attributes = {
             "Sensor": f"({self._where[0]}){self._where[1:]}"
         }
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""
@@ -463,6 +461,11 @@ class MyHOMETemperatureSensor(MyHOMEEntity, SensorEntity):
             "Sensor": f"({self._where[0]}){self._where[1:]}"
         }
 
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
+
     async def async_added_to_hass(self):
         """When entity is added to hass."""
         self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][
@@ -556,6 +559,11 @@ class MyHOMEIlluminanceSensor(MyHOMEEntity, SensorEntity):
             "A": where[: len(where) // 2],
             "PL": where[len(where) // 2 :],
         }
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .gateway import MyHOMEGatewayHandler
 
+from homeassistant.core import callback
 from homeassistant.helpers.entity import Entity
 from homeassistant.const import CONF_ENTITIES
 
@@ -54,6 +55,11 @@ class MyHOMEEntity(Entity):
             model=self._model,
             via_device_id=gateway_device.id if gateway_device else None,
         )
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""

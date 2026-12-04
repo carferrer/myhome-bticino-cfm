@@ -7,7 +7,7 @@ from .ownd.message import OWNCommand, OWNGatewayCommand
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr, entity_registry as er, config_validation as cv
+from homeassistant.helpers import device_registry as dr, entity_registry as er, config_validation as cv, service
 from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 
 from .const import (
@@ -52,14 +52,23 @@ def configured_entity_ids(mac, platforms):
 
 async def async_setup(hass, config):
     """Set up the MyHOME component."""
+    if DOMAIN in config:
+        LOGGER.error("configuration.yaml not supported for this component!")
+        return False
+
     hass.data[DOMAIN] = {}
+    from .sensor import POWER_DURATION_SCHEMA, SERVICE_SEND_INSTANT_POWER
 
-    if DOMAIN not in config:
-        return True
-
-    LOGGER.error("configuration.yaml not supported for this component!")
-
-    return False
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_SEND_INSTANT_POWER,
+        entity_domain="sensor",
+        entity_device_classes={"power"},
+        schema=POWER_DURATION_SCHEMA,
+        func="start_sending_instant_power",
+    )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
