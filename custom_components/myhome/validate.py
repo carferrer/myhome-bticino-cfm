@@ -1,7 +1,7 @@
 """Validator for the MyHome configuration file."""
 import re
 
-from voluptuous import (
+from probatio import (
     Schema,
     Optional,
     Required,

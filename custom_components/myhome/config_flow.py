@@ -5,15 +5,13 @@ import re
 import os
 from typing import Dict, Optional
 
-import async_timeout
-from voluptuous import (
+from probatio import (
     Schema,
     Required,
     Coerce,
     All,
     In,
     Range,
-    IsFile,
 )
 from homeassistant.config_entries import (
     CONN_CLASS_LOCAL_PUSH,
@@ -104,15 +102,17 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             return await self.async_step_test_connection()
 
         try:
-            with async_timeout.timeout(5):
+            async with asyncio.timeout(5):
                 local_gateways = await find_gateways()
         except asyncio.TimeoutError:
-            return self.async_abort(reason="discovery_timeout")
+            return self.async_abort(reason="discover_timeout")
 
         # Find already configured hosts
         already_configured = self._async_current_ids(False)
-        if user_input is not None:
-            local_gateways = [gateway for gateway in local_gateways if dr.format_mac(f'{MACAddress(user_input["serialNumber"])}') not in already_configured]
+        local_gateways = [
+            gateway for gateway in local_gateways
+            if dr.format_mac(str(MACAddress(gateway["serialNumber"]))) not in already_configured
+        ]
 
         # if not local_gateways:
         #     return self.async_abort(reason="all_configured")
@@ -133,9 +133,10 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    async def async_step_custom(self, user_input=None, errors={}):  # pylint: disable=dangerous-default-value
+    async def async_step_custom(self, user_input=None, errors=None):
         """Handle manual gateway setup."""
 
+        errors = dict(errors or {})
         if user_input is not None:
             try:
                 user_input["address"] = str(ipaddress.IPv4Address(user_input["address"]))
@@ -148,16 +149,17 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
                 errors["serialNumber"] = "invalid_mac"
 
             if not errors:
-                user_input["ssdp_location"] = (None,)
-                user_input["ssdp_st"] = (None,)
-                user_input["deviceType"] = (None,)
-                user_input["friendlyName"] = (None,)
-                user_input["manufacturer"] = ("BTicino S.p.A.",)
-                user_input["manufacturerURL"] = ("http://www.bticino.it",)
-                user_input["modelNumber"] = (None,)
-                user_input["UDN"] = (None,)
+                user_input["ssdp_location"] = None
+                user_input["ssdp_st"] = None
+                user_input["deviceType"] = None
+                user_input["friendlyName"] = None
+                user_input["manufacturer"] = "BTicino S.p.A."
+                user_input["manufacturerURL"] = "http://www.bticino.it"
+                user_input["modelNumber"] = None
+                user_input["UDN"] = None
                 self.gateway_handler = OWNGateway(user_input)
                 await self.async_set_unique_id(user_input["serialNumber"], raise_on_progress=False)
+                self._abort_if_unique_id_configured()
                 return await self.async_step_test_connection()
 
         address_suggestion = user_input["address"] if user_input is not None and user_input["address"] is not None else "192.168.2.17"
@@ -194,11 +196,11 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
         self.context.update(
             {
                 CONF_HOST: self.gateway_handler.host,
-                CONF_NAME: self.gateway_handler.model,
+                CONF_NAME: self.gateway_handler.model_name,
                 CONF_MAC: self.gateway_handler.serial,
                 "title_placeholders": {
                     CONF_HOST: self.gateway_handler.host,
-                    CONF_NAME: self.gateway_handler.model,
+                    CONF_NAME: self.gateway_handler.model_name,
                     CONF_MAC: self.gateway_handler.serial,
                 },
             }
@@ -206,12 +208,13 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
 
         return await self.async_step_password(errors={CONF_OWN_PASSWORD: "password_error"})
 
-    async def async_step_test_connection(self, user_input=None, errors={}):  # pylint: disable=unused-argument,dangerous-default-value
+    async def async_step_test_connection(self, user_input=None, errors=None):
         """Testing connection to the OWN Gateway.
 
         Given a configured gateway, will attempt to connect and negociate a
         dummy event session to validate all parameters.
         """
+        errors = dict(errors or {})
         gateway = self.gateway_handler
         assert gateway is not None
 
@@ -249,6 +252,7 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
                 CONF_UDN: gateway.udn,
             }
             _new_entry_options = {
+                **(self._existing_entry.options if self._existing_entry else {}),
                 CONF_WORKER_COUNT: self._existing_entry.options[CONF_WORKER_COUNT] if self._existing_entry and CONF_WORKER_COUNT in self._existing_entry.options else 1,
             }
 
@@ -275,11 +279,12 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             else:
                 return self.async_abort(reason=test_result["Message"])
 
-    async def async_step_port(self, user_input=None, errors={}):  # pylint: disable=dangerous-default-value
+    async def async_step_port(self, user_input=None, errors=None):
         """Port information for the gateway is missing.
 
         Asking user to provide the port on which the gateway is listening.
         """
+        errors = dict(errors or {})
         if user_input is not None:
             # Validate user input
             if 1 <= int(user_input[CONF_PORT]) <= 65535:
@@ -302,11 +307,12 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_password(self, user_input=None, errors={}):  # pylint: disable=dangerous-default-value
+    async def async_step_password(self, user_input=None, errors=None):
         """Password is required to connect the gateway.
 
         Asking user to provide the gateway's password.
         """
+        errors = dict(errors or {})
         if user_input is not None:
             # Validate user input
             self.gateway_handler.password = str(user_input[CONF_OWN_PASSWORD])
@@ -376,7 +382,6 @@ class MyhomeOptionsFlowHandler(OptionsFlow):
 
     def __init__(self, config_entry):
         """Initialize MyHome options flow."""
-        self.config_entry = config_entry
         self.options = dict(config_entry.options)
         self.data = dict(config_entry.data)
         if CONF_WORKER_COUNT not in self.options:
@@ -390,20 +395,19 @@ class MyhomeOptionsFlowHandler(OptionsFlow):
         """Manage the MyHome options."""
         return await self.async_step_user()
 
-    async def async_step_user(self, user_input=None, errors={}):  # pylint: disable=dangerous-default-value
+    async def async_step_user(self, user_input=None, errors=None):
         """Manage the MyHome devices options."""
 
         errors = {}
 
         if user_input is not None:
-            if not os.path.isfile(user_input[CONF_FILE_PATH]):
+            if not await self.hass.async_add_executor_job(os.path.isfile, user_input[CONF_FILE_PATH]):
                 errors[CONF_FILE_PATH] = "invalid_config_path"
 
             self.options.update({CONF_WORKER_COUNT: user_input[CONF_WORKER_COUNT]})
             self.options.update({CONF_FILE_PATH: user_input[CONF_FILE_PATH]})
             self.options.update({CONF_GENERATE_EVENTS: user_input[CONF_GENERATE_EVENTS]})
 
-            _data_update = not (self.data[CONF_HOST] == user_input[CONF_ADDRESS] and self.data[CONF_OWN_PASSWORD] == user_input[CONF_OWN_PASSWORD])
             self.data.update({CONF_HOST: user_input[CONF_ADDRESS]})
             self.data.update({CONF_OWN_PASSWORD: user_input[CONF_OWN_PASSWORD]})
 
@@ -413,9 +417,9 @@ class MyhomeOptionsFlowHandler(OptionsFlow):
                 errors[CONF_ADDRESS] = "invalid_ip"
 
             if not errors:
-                if _data_update:
-                    self.hass.config_entries.async_update_entry(self.config_entry, data=self.data)
-                    await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry, data=self.data, options=self.options
+                )
 
                 return self.async_create_entry(title="", data=self.options)
 

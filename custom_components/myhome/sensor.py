@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from voluptuous import (
+from probatio import (
     Optional,
     Coerce,
     All,

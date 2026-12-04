@@ -44,7 +44,7 @@ class MyHOMEEntity(Entity):
 
         dev_reg = dr.async_get(hass)
         gateway_device = dev_reg.async_get_device_by_identifier(
-            DOMAIN, gateway.unique_id
+            (DOMAIN, gateway.unique_id), gateway.config_entry.entry_id
         )
 
         self._attr_device_info = dr.DeviceInfo(

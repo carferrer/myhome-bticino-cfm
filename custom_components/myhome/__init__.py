@@ -1,7 +1,6 @@
 """ MyHOME integration. """
 
-import aiofiles
-import yaml
+from homeassistant.util.yaml import load_yaml
 
 from OWNd.message import OWNCommand, OWNGatewayCommand
 
@@ -9,7 +8,7 @@ from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er, config_validation as cv
-from homeassistant.const import CONF_MAC
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 
 from .const import (
     ATTR_GATEWAY,
@@ -17,7 +16,6 @@ from .const import (
     CONF_PLATFORMS,
     CONF_ENTITY,
     CONF_ENTITIES,
-    CONF_GATEWAY,
     CONF_WORKER_COUNT,
     CONF_FILE_PATH,
     CONF_GENERATE_EVENTS,
@@ -59,8 +57,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     )
 
     try:
-        async with aiofiles.open(_config_file_path, mode="r") as yaml_file:
-            _validated_config = config_schema(yaml.safe_load(await yaml_file.read()))
+        _validated_config = config_schema(
+            await hass.async_add_executor_job(load_yaml, _config_file_path)
+        )
     except FileNotFoundError:
         LOGGER.error(f"Configartion file '{_config_file_path}' is not present!")
         return False
@@ -88,7 +87,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             CONF_ENTITY
         ].test()
     except OSError as ose:
-        _gateway_handler = hass.data[DOMAIN].pop(CONF_GATEWAY)
+        _gateway_handler = hass.data[DOMAIN][entry.data[CONF_MAC]].pop(CONF_ENTITY)
         _host = _gateway_handler.gateway.host
         raise ConfigEntryNotReady(
             f"Gateway cannot be reached at {_host}, make sure its address is correct."
@@ -276,6 +275,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     hass.services.async_register(DOMAIN, "send_message", handle_send_message)
 
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+
+    async def async_stop(event):
+        await hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY].close_listener()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, async_stop))
+
     return True
 
 
@@ -284,13 +290,23 @@ async def async_unload_entry(hass, entry):
 
     LOGGER.info("Unloading MyHome entry.")
 
-    for platform in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS].keys():
-        await hass.config_entries.async_forward_entry_unload(entry, platform)
+    gateway_data = hass.data[DOMAIN][entry.data[CONF_MAC]]
+    if not await hass.config_entries.async_unload_platforms(
+        entry, tuple(gateway_data[CONF_PLATFORMS])
+    ):
+        return False
 
-    hass.services.async_remove(DOMAIN, "sync_time")
-    hass.services.async_remove(DOMAIN, "send_message")
+    await gateway_data[CONF_ENTITY].close_listener()
 
-    gateway_handler = hass.data[DOMAIN][entry.data[CONF_MAC]].pop(CONF_ENTITY)
     del hass.data[DOMAIN][entry.data[CONF_MAC]]
 
-    return await gateway_handler.close_listener()
+    if not hass.data[DOMAIN]:
+        hass.services.async_remove(DOMAIN, "sync_time")
+        hass.services.async_remove(DOMAIN, "send_message")
+
+    return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry):
+    """Apply data and options changes after they have been saved."""
+    await hass.config_entries.async_reload(entry.entry_id)
