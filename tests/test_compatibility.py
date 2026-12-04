@@ -79,6 +79,27 @@ async def test_discovery_timeout_has_translated_abort():
 
 
 @pytest.mark.asyncio
+async def test_discovery_network_error_still_allows_manual_entry():
+    flow = config_flow.MyhomeFlowHandler()
+    flow._async_current_ids = Mock(return_value=set())
+    flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
+    with patch.object(config_flow, "find_gateways", AsyncMock(side_effect=OSError)):
+        result = await flow.async_step_user()
+    assert result["step_id"] == "user" and flow.discovered_gateways == {}
+
+
+@pytest.mark.asyncio
+async def test_discovery_ignores_invalid_gateway_identity():
+    flow = config_flow.MyhomeFlowHandler()
+    flow._async_current_ids = Mock(return_value=set())
+    flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
+    discovered = [{"serialNumber": "invalid", "modelName": "F452", "address": "192.0.2.1"}]
+    with patch.object(config_flow, "find_gateways", AsyncMock(return_value=discovered)):
+        result = await flow.async_step_user()
+    assert result["step_id"] == "user" and flow.discovered_gateways == {}
+
+
+@pytest.mark.asyncio
 async def test_manual_input_can_be_corrected_after_error():
     flow = config_flow.MyhomeFlowHandler()
     flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)

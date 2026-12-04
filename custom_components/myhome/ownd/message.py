@@ -39,6 +39,51 @@ CLIMATE_MODE_AUTO = "auto"
 PIR_SENSITIVITY_MAPPING = ["low", "medium", "high", "very high"]
 
 
+def _temperature(raw: str) -> float:
+    if not re.fullmatch(r"[01][0-9]{3}", raw):
+        raise ValueError("Invalid OpenWebNet temperature")
+    return int(raw[1:]) / 10 * (-1 if raw[0] == "1" else 1)
+
+
+def _integer(value, low, high, name):
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {name}")
+    try:
+        integer = int(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f"Invalid {name}") from err
+    if (isinstance(value, str) and not re.fullmatch(r"[0-9]+", value)) or (not isinstance(value, str) and value != integer):
+        raise ValueError(f"{name} must be an integer")
+    if not low <= integer <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return integer
+
+
+def _energy_where(where):
+    where = str(where)
+    if not re.fullmatch(r"[57][0-9]+(?:#0)?", where):
+        raise ValueError("Invalid energy sensor address")
+    return f"{where}#0" if where.startswith("7") and "#" not in where else where
+
+
+def _past_date(month, day, today):
+    for year in (today.year, today.year - 1):
+        try:
+            date = datetime.date(year, month, day)
+        except ValueError:
+            continue
+        if date <= today:
+            return date
+    raise ValueError("Invalid energy history date")
+
+
+def _timezone_offset(now):
+    seconds = now.utcoffset().total_seconds()
+    if seconds % 3600:
+        raise ValueError("OpenWebNet cannot encode a fractional-hour timezone offset")
+    return f"{0 if seconds >= 0 else 1}{abs(int(seconds)) // 3600:02d}"
+
+
 class OWNMessage:
     _ACK = re.compile(r"^\*#\*1##$")  #  *#*1##
     _NACK = re.compile(r"^\*#\*0##$")  #  *#*0##
@@ -48,7 +93,7 @@ class OWNMessage:
     _SHA = re.compile(r"^\*98\*(\d)##$")  #  *98*SHA##
 
     _STATUS = re.compile(
-        r"^\*(?P<who>\d+)\*(?P<what>\d+)(?P<what_param>(?:#\d+)*)\*(?P<where>\*|#?\d+)(?P<where_param>(?:#\d+)*)##$"  # pylint: disable=line-too-long
+        r"^\*(?P<who>\d+)\*(?P<what>\d+)(?P<what_param>(?:#\d+)*)\*(?P<where>\*|#?\d+)(?P<where_param>(?:#\d+)*)(?P<av_end>\*)?##$"  # pylint: disable=line-too-long
     )  #  *WHO*WHAT*WHERE##
     _STATUS_REQUEST = re.compile(
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)##$"
@@ -57,7 +102,7 @@ class OWNMessage:
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*#(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
     )  #  *#WHO*WHERE*#DIMENSION*VAL1*VALn##
     _DIMENSION_REQUEST = re.compile(
-        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)##$"
+        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)##$"
     )  #  *#WHO*WHERE*DIMENSION##
     _DIMENSION_REQUEST_REPLY = re.compile(
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
@@ -72,6 +117,12 @@ class OWNMessage:
         self._who = ""
         self._where = ""
         self._is_valid_message = False
+        self._message_type = "UNKNOWN"
+        self._what = self._dimension = None
+        self._what_param = self._where_param = self._dimension_param = []
+        self._dimension_value = None
+        if not isinstance(data, str) or not data.isascii() or len(data) > 4096 or "\n" in data or "\r" in data:
+            return
 
         if self._STATUS.match(self._raw):
             self._is_valid_message = True
@@ -79,12 +130,15 @@ class OWNMessage:
             self._family = "EVENT"
             self._message_type = "STATUS"
             self._who = int(self._match.group("who"))
+            if self._match.group("av_end") and self._who != 7:
+                self._is_valid_message = False
+                return
             self._what = int(self._match.group("what"))
             if self._what == 1000:
                 self._family = "COMMAND_TRANSLATION"
             self._what_param = self._match.group("what_param").split("#")
             del self._what_param[0]
-            self._where = self._match.group("where")
+            self._where = self._match.group("where") or ""
             self._where_param = self._match.group("where_param").split("#")
             del self._where_param[0]
             self._dimension = None
@@ -99,7 +153,7 @@ class OWNMessage:
             self._who = int(self._match.group("who"))
             self._what = None
             self._what_param = None
-            self._where = self._match.group("where")
+            self._where = self._match.group("where") or ""
             self._where_param = self._match.group("where_param").split("#")
             del self._where_param[0]
             self._dimension = None
@@ -114,11 +168,11 @@ class OWNMessage:
             self._who = int(self._match.group("who"))
             self._what = None
             self._what_param = None
-            self._where = self._match.group("where")
+            self._where = self._match.group("where") or ""
             self._where_param = self._match.group("where_param").split("#")
             del self._where_param[0]
             self._dimension = int(self._match.group("dimension"))
-            self._dimension_param = None
+            self._dimension_param = self._match.group("dimension_param").split("#")[1:]
             self._dimension_value = None
 
         elif self._DIMENSION_REQUEST_REPLY.match(self._raw):
@@ -129,7 +183,7 @@ class OWNMessage:
             self._who = int(self._match.group("who"))
             self._what = None
             self._what_param = None
-            self._where = self._match.group("where")
+            self._where = self._match.group("where") or ""
             self._where_param = self._match.group("where_param").split("#")
             del self._where_param[0]
             self._dimension = int(self._match.group("dimension"))
@@ -146,7 +200,7 @@ class OWNMessage:
             self._who = int(self._match.group("who"))
             self._what = None
             self._what_param = None
-            self._where = self._match.group("where")
+            self._where = self._match.group("where") or ""
             self._where_param = self._match.group("where_param").split("#")
             del self._where_param[0]
             self._dimension = int(self._match.group("dimension"))
@@ -157,24 +211,22 @@ class OWNMessage:
 
     @classmethod
     def parse(cls, data) -> Optional[OWNMessage]:
-        if (
-            cls._ACK.match(data)
-            or cls._NACK.match(data)
-            or cls._COMMAND_SESSION.match(data)
-            or cls._EVENT_SESSION.match(data)
-            or cls._NONCE.match(data)
-            or cls._SHA.match(data)
-        ):
-            return OWNSignaling(data)
-        elif cls._STATUS.match(data) or cls._DIMENSION_REQUEST_REPLY.match(data):
-            return OWNEvent.parse(data)
-        elif (
-            cls._STATUS_REQUEST.match(data)
-            or cls._DIMENSION_REQUEST.match(data)
-            or cls._DIMENSION_WRITING.match(data)
-        ):
+        if not isinstance(data, str) or not data.isascii() or len(data) > 4096 or "\n" in data or "\r" in data:
+            return None
+        try:
+            if any(pattern.fullmatch(data) for pattern in (cls._ACK, cls._NACK, cls._COMMAND_SESSION, cls._EVENT_SESSION, cls._NONCE, cls._SHA)):
+                signal = OWNSignaling(data)
+                return signal if signal.is_valid else None
+            base = cls(data)
+            if not base.is_valid:
+                return None
+            if base.who in (1, 2, 15) and base._where_param[:1] == ["4"] and len(base._where_param) < 2:
+                return None
+            if cls._STATUS.fullmatch(data) or cls._DIMENSION_REQUEST_REPLY.fullmatch(data):
+                return OWNEvent.parse(data)
             return OWNCommand.parse(data)
-        else:
+        except (ValueError, TypeError, IndexError, AttributeError, OverflowError):
+            # A syntactically valid frame can still have incomplete/invalid payloads.
             return None
 
     @property
@@ -213,7 +265,7 @@ class OWNMessage:
         return (
             self._where_param[1]
             if self._who in [1, 2, 15]
-            and len(self._where_param) > 0
+            and len(self._where_param) > 1
             and self._where_param[0] == "4"
             else None
         )
@@ -253,11 +305,11 @@ class OWNMessage:
                 _event.update({"where parameters": self._where_param[2:]})
         elif self._where_param:
             _event.update({"where parameters": self._where_param})
-        if self._what:
+        if self._what is not None:
             _event.update({"what": self._what})
         if self._what_param:
             _event.update({"what parameters": self._what_param})
-        if self._dimension:
+        if self._dimension is not None:
             _event.update({"dimension": self._dimension})
         if self._dimension_param:
             _event.update({"dimension parameters": self._dimension_param})
@@ -278,8 +330,7 @@ class OWNMessage:
     @property
     def is_general(self) -> bool:
         if self.who == 1 or self.who == 2:
-            if self._where == "0":
-                return True
+            return self._where == "0"
         else:
             return False
 
@@ -370,7 +421,7 @@ class OWNEvent(OWNMessage):
             elif _who == 18:
                 return OWNEnergyEvent(data)
             elif _who == 25:
-                _where = re.match(r"^\*.+\*(?P<where>\d+)##$", data).group("where")
+                _where = OWNMessage(data).where
                 if _where.startswith("2"):
                     return OWNCENPlusEvent(data)
                 elif _where.startswith("3"):
@@ -464,7 +515,7 @@ class OWNLightingEvent(OWNEvent):
         if self._dimension is not None:
             if self._dimension == 1 or self._dimension == 4:  # Brightness value
                 self._brightness = int(self._dimension_value[0]) - 100
-                self._transition = int(self._dimension_value[1])
+                self._transition = int(self._dimension_value[1]) if len(self._dimension_value) > 1 and self._dimension_value[1] else None
                 if self._brightness == 0:
                     self._state = 0
                     self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched off."
@@ -517,7 +568,7 @@ class OWNLightingEvent(OWNEvent):
 
     @property
     def is_on(self) -> bool:
-        return 0 < self._state < 32
+        return None if self._state is None or self._state >= 32 else 0 < self._state < 32
 
     @property
     def timer(self):
@@ -724,9 +775,7 @@ class OWNHeatingEvent(OWNEvent):
                 and self._what_param[0] is not None
             ):
                 self._type = MESSAGE_TYPE_MODE_TARGET
-                self._set_temperature = float(
-                    f"{self._what_param[0][1:3]}.{self._what_param[0][-1]}"
-                )
+                self._set_temperature = _temperature(self._what_param[0])
                 self._human_readable_log += f" at {self._set_temperature}°C."
             else:
                 self._human_readable_log += "."
@@ -734,15 +783,11 @@ class OWNHeatingEvent(OWNEvent):
         if self._dimension == 0:  # Temperature
             if self._sensor is None:
                 self._type = MESSAGE_TYPE_MAIN_TEMPERATURE
-                self._measured_temperature = float(
-                    f"{self._dimension_value[0][1:3]}.{self._dimension_value[0][-1]}"
-                )
+                self._measured_temperature = _temperature(self._dimension_value[0])
                 self._human_readable_log = f"Zone {self._zone}'s main sensor is reporting a temperature of {self._measured_temperature}°C."  # pylint: disable=line-too-long
             else:
                 self._type = MESSAGE_TYPE_SECONDARY_TEMPERATURE
-                self._secondary_temperature = float(
-                    f"{self._dimension_value[0][1:3]}.{self._dimension_value[0][-1]}"
-                )
+                self._secondary_temperature = _temperature(self._dimension_value[0])
                 self._human_readable_log = f"Zone {self._zone}'s secondary sensor {self._sensor} is reporting a temperature of {self._secondary_temperature}°C."  # pylint: disable=line-too-long
 
         elif self._dimension == 11:  # Fan speed
@@ -756,9 +801,7 @@ class OWNHeatingEvent(OWNEvent):
 
         elif self._dimension == 12:  # Local set temperature (set+offset)
             self._type = MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE
-            self._local_set_temperature = float(
-                f"{self._dimension_value[0][1:3]}.{self._dimension_value[0][-1]}"
-            )
+            self._local_set_temperature = _temperature(self._dimension_value[0])
             self._human_readable_log = f"Zone {self._zone}'s local target temperature is set to {self._local_set_temperature}°C."  # pylint: disable=line-too-long
 
         elif self._dimension == 13:  # Local offset
@@ -783,9 +826,7 @@ class OWNHeatingEvent(OWNEvent):
 
         elif self._dimension == 14:  # Set temperature
             self._type = MESSAGE_TYPE_TARGET_TEMPERATURE
-            self._set_temperature = float(
-                f"{self._dimension_value[0][1:3]}.{self._dimension_value[0][-1]}"
-            )
+            self._set_temperature = _temperature(self._dimension_value[0])
             self._human_readable_log = f"Zone {self._zone}'s target temperature is set to {self._set_temperature}°C."  # pylint: disable=line-too-long
 
         elif self._dimension == 19:  # Valves status
@@ -817,7 +858,7 @@ class OWNHeatingEvent(OWNEvent):
                     self._cooling_fan_on = True
                     self._is_active = True
                     self._cooling_fan_speed = _fan_mode
-                    self._human_readable_log = f"Zone {self._zone}'s cooling fan is on at speed {self._fan_speed}"  # pylint: disable=line-too-long
+                    self._human_readable_log = f"Zone {self._zone}'s cooling fan is on at speed {self._cooling_fan_speed}"  # pylint: disable=line-too-long
                 else:
                     self._cooling_fan_on = False
                     self._is_active = False
@@ -848,11 +889,13 @@ class OWNHeatingEvent(OWNEvent):
                     self._is_active = False
                     self._human_readable_log += "; heating fan is off."
 
+            self._is_active = self._is_cooling or self._is_heating
+
         elif self._dimension == 20:  # Actuator status
             self._type = MESSAGE_TYPE_ACTION
             self._is_active = self._dimension_value[0] in _actuator_active_states
             self._actuator = (
-                self._where_param[0] if self._where_param[0] is not None else 1
+                self._where_param[0] if self._where_param else 1
             )
             _value = int(self._dimension_value[0])
             if _value == 0:
@@ -896,7 +939,7 @@ class OWNHeatingEvent(OWNEvent):
 
         elif self._dimension == 60:  # Humidity
             self._type = MESSAGE_TYPE_MAIN_HUMIDITY
-            self._measured_humidity = float(self._dimension_value[0])
+            self._measured_humidity = _integer(self._dimension_value[0], 0, 100, "humidity")
             self._human_readable_log = f"Zone {self._zone}'s main sensor is reporting a humidity of {self._measured_humidity}%."  # pylint: disable=line-too-long
 
     @property
@@ -1171,7 +1214,7 @@ class OWNGatewayEvent(OWNEvent):
             self._minute = self._dimension_value[1]
             self._second = self._dimension_value[2]
             # Timezone is sometimes missing from messages, assuming UTC
-            if self._dimension_value[3] != "":
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
                 self._timezone = (
                     f"+{self._dimension_value[3][1:]}:00"
                     if self._dimension_value[3][0] == "0"
@@ -1243,7 +1286,7 @@ class OWNGatewayEvent(OWNEvent):
             self._minute = self._dimension_value[1]
             self._second = self._dimension_value[2]
             # Timezone is sometimes missing from messages, assuming UTC
-            if self._dimension_value[3] != "":
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
                 self._timezone = (
                     f"+{self._dimension_value[3][1:]}:00"
                     if self._dimension_value[3][0] == "0"
@@ -1300,15 +1343,15 @@ class OWNCENEvent(OWNEvent):
 
     @property
     def is_held(self):
-        return int(self._state) == 3
+        return self._state == "3"
 
     @property
     def is_released_after_short_press(self):
-        return int(self._state) == 1
+        return self._state == "1"
 
     @property
     def is_released_after_long_press(self):
-        return int(self._state) == 2
+        return self._state == "2"
 
 
 class OWNSceneEvent(OWNEvent):
@@ -1362,8 +1405,8 @@ class OWNEnergyEvent(OWNEvent):
     def __init__(self, data):
         super().__init__(data)
 
-        if not self._where.startswith("5") and not self._where.startswith("7"):
-            return None
+        if not self._where.startswith(("5", "7")):
+            raise ValueError("Unsupported energy address")
 
         self._type = None
         self._sensor = self._where[1:]
@@ -1382,27 +1425,8 @@ class OWNEnergyEvent(OWNEvent):
                 self._human_readable_log = f"Sensor {self._sensor} is reporting an active power draw of {self._active_power} W."  # pylint: disable=line-too-long
             elif self._dimension == 511:
                 _now = datetime.date.today()
-                _raw_message_date = datetime.date(
-                    _now.year,
-                    int(self._dimension_param[0]),
-                    int(self._dimension_param[1]),
-                )
-                try:
-                    if _raw_message_date > _now:
-                        _message_date = datetime.date(
-                            _now.year - 1,
-                            int(self._dimension_param[0]),
-                            int(self._dimension_param[1]),
-                        )
-                    else:
-                        _message_date = datetime.date(
-                            _now.year,
-                            int(self._dimension_param[0]),
-                            int(self._dimension_param[1]),
-                        )
-                except ValueError:
-                    return None
-
+                _message_date = _past_date(int(self._dimension_param[0]), int(self._dimension_param[1]), _now)
+                _integer(self._dimension_value[0], 1, 25, "history hour")
                 if int(self._dimension_value[0]) != 25:
                     self._type = MESSAGE_TYPE_HOURLY_CONSUMPTION
                     self._hourly_consumption["date"] = _message_date
@@ -1462,7 +1486,7 @@ class OWNEnergyEvent(OWNEvent):
             elif self._dimension == 52:
                 self._type = MESSAGE_TYPE_MONTHLY_CONSUMPTION
                 _message_date = datetime.date(
-                    int(f"20{self._dimension_param[0]}"), self._dimension_param[1], 1
+                    2000 + int(self._dimension_param[0]), int(self._dimension_param[1]), 1
                 )
                 self._monthly_consumption["date"] = _message_date
                 self._monthly_consumption["value"] = int(self._dimension_value[0])
@@ -1513,6 +1537,8 @@ class OWNDryContactEvent(OWNEvent):
     def __init__(self, data):
         super().__init__(data)
 
+        if self._what not in (30, 31):
+            raise ValueError("Invalid dry contact status")
         self._state = 1 if self._what == 31 else 0
         self._detection = int(self._what_param[0])
         self._sensor = self._where[1:]
@@ -1608,8 +1634,23 @@ class OWNCommand(OWNMessage):
     Dividing this in a subclass provides better clarity
     """
 
+    def __init__(self, data):
+        super().__init__(data)
+        if self._family in ("EVENT", "COMMAND_TRANSLATION"):
+            self._family = "COMMAND"
+
     @classmethod
     def parse(cls, data) -> Optional[OWNCommand]:
+        # This entry point is also used directly by the raw-message HA service.
+        try:
+            if not OWNMessage(data).is_valid:
+                return None
+            return cls._parse_command(data)
+        except (ValueError, TypeError, IndexError, AttributeError, OverflowError):
+            return None
+
+    @classmethod
+    def _parse_command(cls, data) -> Optional[OWNCommand]:
         _match = re.match(r"^\*#?(?P<who>\d+)\*.+##$", data)
 
         if _match:
@@ -1650,7 +1691,7 @@ class OWNCommand(OWNMessage):
             elif _who == 24:
                 return cls(data)
             elif _who == 25:
-                _where = re.match(r"^\*.+\*(?P<where>\d+)##$", data).group("where")
+                _where = OWNMessage(data).where
                 if _where.startswith("2"):
                     return cls(data)
                 elif _where.startswith("3"):
@@ -1705,7 +1746,8 @@ class OWNLightingCommand(OWNCommand):
 
     @classmethod
     def switch_on(cls, where, _transition=None):
-        if _transition is not None and _transition >= 0 and _transition <= 255:
+        if _transition is not None:
+            _transition = _integer(_transition, 0, 255, "transition")
             message = cls(f"*1*1#{_transition}*{where}##")
             message._human_readable_log = f"Switching ON light {message._where}{message._interface_log_text} with transition speed {_transition}."
         else:
@@ -1715,7 +1757,8 @@ class OWNLightingCommand(OWNCommand):
 
     @classmethod
     def switch_off(cls, where, _transition=None):
-        if _transition is not None and _transition >= 0 and _transition <= 255:
+        if _transition is not None:
+            _transition = _integer(_transition, 0, 255, "transition")
             message = cls(f"*1*0#{_transition}*{where}##")
             message._human_readable_log = f"Switching OFF light {message._where}{message._interface_log_text} with transition speed {_transition}."
         else:
@@ -1725,8 +1768,8 @@ class OWNLightingCommand(OWNCommand):
 
     @classmethod
     def set_brightness(cls, where, _level=30, _transition=0):
-        command_level = int(_level) + 100
-        transition_speed = _transition if _transition >= 0 and _transition <= 255 else 0
+        command_level = _integer(_level, 0, 100, "brightness") + 100
+        transition_speed = _integer(_transition, 0, 255, "transition")
         message = cls(f"*#1*{where}*#1*{command_level}*{transition_speed}##")
         message._human_readable_log = (
             f"Setting light {message._where}{message._interface_log_text} brightness to {_level}% with transition speed {transition_speed}."  # pylint: disable=line-too-long
@@ -1771,6 +1814,7 @@ class OWNAutomationCommand(OWNCommand):
 
     @classmethod
     def set_shutter_level(cls, where, level=30):
+        level = _integer(level, 0, 100, "shutter position")
         message = cls(f"*#2*{where}*#11#001*{level}##")
         message._human_readable_log = f"Setting shutter {message._where}{message._interface_log_text} position to {level}%."
         return message
@@ -1809,6 +1853,7 @@ class OWNHeatingCommand(OWNCommand):
 
     @classmethod
     def set_mode(cls, where, mode: str, standalone=False):
+        where = str(where)
         central_local = re.compile(r"^#0#\d+$")
         if central_local.match(str(where)):
             zone = where
@@ -1840,6 +1885,9 @@ class OWNHeatingCommand(OWNCommand):
 
     @classmethod
     def set_temperature(cls, where, temperature: float, mode: str, standalone=False):
+        where = str(where)
+        if mode not in (CLIMATE_MODE_HEAT, CLIMATE_MODE_COOL, CLIMATE_MODE_AUTO):
+            raise ValueError("Invalid temperature mode")
         central_local = re.compile(r"^#0#\d+$")
         if central_local.match(str(where)):
             zone = where
@@ -1879,15 +1927,16 @@ class OWNHeatingCommand(OWNCommand):
 class OWNAVCommand(OWNCommand):
     @classmethod
     def receive_video(cls, where):
+        where = str(_integer(where, 0, 4999, "camera address"))
         camera_id = where
         if int(where) < 100:
-            where = f"40{camera_id}"
+            where = f"40{int(camera_id):02d}"
         elif int(where) >= 4000 and int(where) < 5000:
             camera_id = where[2:]
         else:
             return None
 
-        message = cls(f"*7*0*{where}##")
+        message = cls(f"*7*0*{where}*##")
         message._human_readable_log = f"Opening video stream for camera {camera_id}."
         return message
 
@@ -1914,12 +1963,15 @@ class OWNGatewayCommand(OWNCommand):
         self._date = None
         self._datetime = None
 
+        if self._dimension_value is None:
+            return
+
         if self._dimension == 0:
             self._hour = self._dimension_value[0]
             self._minute = self._dimension_value[1]
             self._second = self._dimension_value[2]
             # Timezone is sometimes missing from messages, assuming UTC
-            if self._dimension_value[3] != "":
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
                 self._timezone = (
                     f"+{self._dimension_value[3][1:]}:00"
                     if self._dimension_value[3][0] == "0"
@@ -1950,7 +2002,7 @@ class OWNGatewayCommand(OWNCommand):
             self._minute = self._dimension_value[1]
             self._second = self._dimension_value[2]
             # Timezone is sometimes missing from messages, assuming UTC
-            if self._dimension_value[3] != "":
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
                 self._timezone = (
                     f"+{self._dimension_value[3][1:]}:00"
                     if self._dimension_value[3][0] == "0"
@@ -1971,12 +2023,8 @@ class OWNGatewayCommand(OWNCommand):
     @classmethod
     def set_datetime_to_now(cls, time_zone: str):
         timezone = pytz.timezone(time_zone)
-        now = timezone.localize(datetime.datetime.now())
-        timezone_offset = (
-            f"0{now.strftime('%z')[1:3]}"
-            if now.strftime("%z")[0] == "+"
-            else f"1{now.strftime('%z')[1:3]}"
-        )
+        now = datetime.datetime.now(timezone)
+        timezone_offset = _timezone_offset(now)
         message = cls(
             f"*#13**#22*{now.strftime('%H*%M*%S')}*{timezone_offset}*0{now.strftime('%w*%d*%m*%Y##')}"  # pylint: disable=line-too-long
         )
@@ -1986,7 +2034,7 @@ class OWNGatewayCommand(OWNCommand):
     @classmethod
     def set_date_to_today(cls, time_zone: str):
         timezone = pytz.timezone(time_zone)
-        now = timezone.localize(datetime.datetime.now())
+        now = datetime.datetime.now(timezone)
         message = cls(f"*#13**#1*0{now.strftime('%w*%d*%m*%Y##')}")
         message._human_readable_log = f"Setting gateway date to: {message._date}."
         return message
@@ -1994,12 +2042,8 @@ class OWNGatewayCommand(OWNCommand):
     @classmethod
     def set_time_to_now(cls, time_zone: str):
         timezone = pytz.timezone(time_zone)
-        now = timezone.localize(datetime.datetime.now())
-        timezone_offset = (
-            f"0{now.strftime('%z')[1:3]}"
-            if now.strftime("%z")[0] == "+"
-            else f"1{now.strftime('%z')[1:3]}"
-        )
+        now = datetime.datetime.now(timezone)
+        timezone_offset = _timezone_offset(now)
         message = cls(f"*#13**#0*{now.strftime('%H*%M*%S')}*{timezone_offset}*##")
         message._human_readable_log = f"Setting gateway time to: {message._time}."
         return message
@@ -2008,20 +2052,18 @@ class OWNGatewayCommand(OWNCommand):
 class OWNEnergyCommand(OWNCommand):
     @classmethod
     def start_sending_instant_power(cls, where, duration: int = 65):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
-        duration = 255 if duration > 255 else duration
+        where = _energy_where(where)
+        duration = _integer(duration, 1, 255, "duration")
         message = cls(f"*#18*{where}*#1200#1*{duration}##")
         message._human_readable_log = f"Requesting instant power draw update from sensor {where} for {duration} minutes."  # pylint: disable=line-too-long
         return message
 
     @classmethod
     def get_hourly_consumption(cls, where, date: datetime.date):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        where = _energy_where(where)
         today = datetime.date.today()
-        one_year_ago = datetime.date(
-            year=today.year - 1, month=today.month, day=today.day
-        )
-        if date < one_year_ago:
+        one_year_ago = today - relativedelta(years=1)
+        if date < one_year_ago or date > today:
             return None
         message = cls(f"*#18*{where}*511#{date.month}#{date.day}##")
         message._human_readable_log = (
@@ -2031,7 +2073,7 @@ class OWNEnergyCommand(OWNCommand):
 
     @classmethod
     def get_partial_daily_consumption(cls, where):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        where = _energy_where(where)
         message = cls(f"*#18*{where}*54##")
         message._human_readable_log = (
             f"Requesting today's partial power consumption from sensor {where}."
@@ -2040,7 +2082,7 @@ class OWNEnergyCommand(OWNCommand):
 
     @classmethod
     def get_daily_consumption(cls, where, year, month):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        where = _energy_where(where)
         today = datetime.date.today()
         one_year_ago = today - relativedelta(years=1)
         two_year_ago = today - relativedelta(years=2)
@@ -2058,7 +2100,7 @@ class OWNEnergyCommand(OWNCommand):
 
     @classmethod
     def get_partial_monthly_consumption(cls, where):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        where = _energy_where(where)
         message = cls(f"*#18*{where}*53##")
         message._human_readable_log = (
             f"Requesting this month's partial power consumption from sensor {where}."
@@ -2067,14 +2109,16 @@ class OWNEnergyCommand(OWNCommand):
 
     @classmethod
     def get_monthly_consumption(cls, where, year, month):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        year = _integer(year, 2000, 2099, "year")
+        month = _integer(month, 1, 12, "month")
+        where = _energy_where(where)
         message = cls(f"*#18*{where}*52#{str(year)[2:]}#{month}##")
         message._human_readable_log = f"Requesting monthly power consumption for {year}-{month} from sensor {where}."  # pylint: disable=line-too-long
         return message
 
     @classmethod
     def get_total_consumption(cls, where):
-        where = f"{where}#0" if str(where).startswith("7") else str(where)
+        where = _energy_where(where)
         message = cls(f"*#18*{where}*51##")
         message._human_readable_log = (
             f"Requesting total power consumption from sensor {where}."
@@ -2096,9 +2140,10 @@ class OWNSignaling(OWNMessage):
     It is dedicated to signaling messages such as ACK or Authentication negotiation
     """
 
-    def __init__(self, data):  # pylint: disable=super-init-not-called
+    def __init__(self, data):
+        super().__init__(data)
         self._raw = data
-        self._family = None
+        self._family = "UNKNOWN"
         self._type = "UNKNOWN"
         self._human_readable_log = data
 
@@ -2119,7 +2164,7 @@ class OWNSignaling(OWNMessage):
             self._human_readable_log = (
                 f"Nonce challenge received: {self._match.group(1)}."
             )
-        elif self._SHA.match(self._raw):
+        elif self._SHA.match(self._raw) and self._SHA.match(self._raw).group(1) in ("1", "2"):
             self._match = self._SHA.match(self._raw)
             self._family = "SIGNALING"
             self._type = f"SHA{'-1' if self._match.group(1) == '1' else '-256'}"
@@ -2135,10 +2180,13 @@ class OWNSignaling(OWNMessage):
             self._type = "EVENT_SESSION"
             self._human_readable_log = "Event session requested."
 
+        self._is_valid_message = self._family == "SIGNALING"
+        self._message_type = self._type
+
     @property
     def nonce(self):
         """Return the authentication nonce IF the message is a nonce message"""
-        if self.is_nonce:  # pylint: disable=using-constant-test
+        if self.is_nonce():
             return self._match.group(1)
         else:
             return None
@@ -2146,7 +2194,7 @@ class OWNSignaling(OWNMessage):
     @property
     def sha_version(self):
         """Return the authentication SHA version IF the message is a SHA challenge message"""
-        if self.is_sha:  # pylint: disable=using-constant-test
+        if self.is_sha():
             return self._match.group(1)
         else:
             return None

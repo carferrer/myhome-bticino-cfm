@@ -14,6 +14,12 @@ repository. HACS and release ZIP installations no longer depend on the separate
 dependencies `python-dateutil` and `pytz` are still installed automatically;
 `aiohttp` is supplied by Home Assistant.
 
+The bundled protocol has regression tests for authentication, connection cleanup,
+discovery, malformed messages and command encoding. See the
+[OWNd review](docs/ownd-review.md) for fixes, protocol references and validation
+limits. CI treats deprecation warnings originating in this integration or its
+bundled protocol as errors on both supported Home Assistant versions.
+
 The integration is able to install the gateway via the Home-Assistant graphical user interface, configuring the different devices needs to be done in YAML files however.
 
 Some common gateways should be auto-discovered, but it is still possible to force the inclusion of a gateway not discovered. One limitation however is that the gateway needs to be in the same network as your Home-Assistant instance.

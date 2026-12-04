@@ -212,6 +212,8 @@ class MyHOMELight(MyHOMEEntity, LightEntity):
 
     def handle_event(self, message: OWNLightingEvent):
         """Handle an event message."""
+        if message.is_on is None:
+            return
         LOGGER.info(
             "%s %s",
             self._gateway_handler.log_id,

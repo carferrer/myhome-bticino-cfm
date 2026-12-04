@@ -104,13 +104,21 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
                 local_gateways = await find_gateways()
         except asyncio.TimeoutError:
             return self.async_abort(reason="discover_timeout")
+        except OSError:
+            # Multicast may be unavailable; keep manual configuration accessible.
+            local_gateways = []
 
         # Find already configured hosts
         already_configured = self._async_current_ids(False)
-        local_gateways = [
-            gateway for gateway in local_gateways
-            if dr.format_mac(str(MACAddress(gateway["serialNumber"]))) not in already_configured
-        ]
+        valid_gateways = []
+        for gateway in local_gateways:
+            try:
+                serial = dr.format_mac(str(MACAddress(gateway["serialNumber"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if serial not in already_configured:
+                valid_gateways.append(gateway)
+        local_gateways = valid_gateways
 
         # if not local_gateways:
         #     return self.async_abort(reason="all_configured")

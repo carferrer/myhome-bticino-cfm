@@ -3,10 +3,15 @@
 import asyncio
 import email.parser
 import socket
-import xml.dom.minidom
+import logging
+import xml.etree.ElementTree as ET
 from urllib.parse import urlparse
 
 import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
+HTTP_TIMEOUT = 5
+MAX_XML_BYTES = 1024 * 1024
 
 
 class SSDPMessage:
@@ -22,7 +27,7 @@ class SSDPMessage:
         self.headers = list(headers)
         self.headers_dictionary = {}
         for header in self.headers:
-            self.headers_dictionary.setdefault(header[0], header[1])
+            self.headers_dictionary.setdefault(header[0].lower(), header[1])
 
     @classmethod
     def parse(cls, msg):
@@ -69,7 +74,7 @@ class SSDPResponse(SSDPMessage):
     def parse(cls, msg):
         """Parse message string to response object."""
         lines = msg.splitlines()
-        version, status_code, reason = lines[0].split()
+        version, status_code, reason = lines[0].split(maxsplit=2)
         headers = cls.parse_headers("\r\n".join(lines[1:]))
         return cls(
             version=version, status_code=status_code, reason=reason, headers=headers
@@ -131,207 +136,151 @@ class SimpleServiceDiscoveryProtocol(asyncio.DatagramProtocol):
         self._transport = transport
 
     def datagram_received(self, data, addr):
-        data = data.decode()
-
-        if data.startswith("HTTP/"):
+        try:
+            if len(data) > 8192:
+                return
+            data = data.decode("ascii")
+            if not data.startswith("HTTP/"):
+                return
             response = SSDPResponse.parse(data)
-            if (
-                response.headers_dictionary["USN"].startswith("uuid:pnp-webserver-")
-                or response.headers_dictionary["USN"].startswith("uuid:pnp-scheduler-")
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:pnp-scheduler201-"
-                )
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:pnp-touchscreen-"
-                )
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:pnp-myhomeserver1-"
-                )
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:upnp-Basic gateway-"
-                )
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:upnp-IPscenariomodule-"
-                )
-                or response.headers_dictionary["USN"].startswith(
-                    "uuid:upnp-IPscenarioModule-"
-                )
-            ):
-
-                self._recvq.put_nowait(
-                    {
-                        "address": addr[0],
-                        "ssdp_location": response.headers_dictionary["LOCATION"],
-                        "ssdp_st": response.headers_dictionary["ST"],
-                    }
-                )
+            headers = response.headers_dictionary
+            if response.status_code != 200 or not headers.get("usn", "").lower().startswith((
+                "uuid:pnp-webserver-", "uuid:pnp-scheduler-", "uuid:pnp-scheduler201-",
+                "uuid:pnp-touchscreen-", "uuid:pnp-myhomeserver1-",
+                "uuid:upnp-basic gateway-", "uuid:upnp-ipscenariomodule-",
+            )):
+                return
+            location = headers["location"]
+            _validate_url(location)
+            self._recvq.put_nowait({"address": addr[0], "ssdp_location": location, "ssdp_st": headers["st"]})
+        except (UnicodeError, ValueError, IndexError, KeyError, asyncio.QueueFull):
+            # One malformed or duplicate datagram must not abort discovery.
+            return
 
     def error_received(self, exc):
-        self._excq.put_nowait(exc)
+        try:
+            self._excq.put_nowait(exc)
+        except asyncio.QueueFull:
+            pass
 
     def connection_lost(self, exc):
         if exc is not None:
-            self._excq.put_nowait(exc)
+            self.error_received(exc)
+        self._transport = None
 
-        if self._transport is not None:
-            self._transport.close()
-            self._transport = None
+
+def _validate_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Invalid UPnP URL")
+    return parsed
 
 
 def _get_soap_body(namespace: str, action: str) -> str:
-    soap_body = f"""
-        <?xml version="1.0"?>
+    return (
+        '<?xml version="1.0"?>'
+        '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" '
+        'soap:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f'<soap:Body><m:{action} xmlns:m="{namespace}" /></soap:Body></soap:Envelope>'
+    )
 
-        <soap:Envelope
-        xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
-        soap:encodingStyle="http://schemas.xmlsoap.org/soap/encoding">
 
-        <soap:Body>
-        <m:{action} xmlns:m="{namespace}">
-        </m:{action}>
-        </soap:Body>
+async def _fetch_xml(url, *, method="GET", data=None, headers=None):
+    _validate_url(url)
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.request(method, url, data=data, headers=headers) as response:
+            response.raise_for_status()
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                body.extend(chunk)
+                if len(body) > MAX_XML_BYTES:
+                    raise ValueError("UPnP response exceeds size limit")
+    # UPnP does not need DTDs or entity declarations. Reject them before parsing.
+    if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+        raise ValueError("UPnP XML declarations are not supported")
+    return ET.fromstring(body, parser=ET.XMLParser(target=_NoDoctypeTreeBuilder()))
 
-        </soap:Envelope>
-    """
-    return soap_body
+
+class _NoDoctypeTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        """Reject DTDs even when XML arrives in UTF-16 or another encoding."""
+        raise ValueError("UPnP DTDs are not supported")
+
+
+def _xml_text(root, name):
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == name:
+            return element.text.strip() if element.text else None
+    return None
 
 
 async def get_port(scpd_location: str) -> int:
-
-    host = urlparse(scpd_location).netloc
-    scheme = urlparse(scpd_location).scheme
+    parsed = _validate_url(scpd_location)
+    namespace = "urn:schemas-bticino-it:service:openserver:1"
+    action = "getopenserverPort"
     try:
-        async with aiohttp.ClientSession() as session:
-
-            service_ns = "urn:schemas-bticino-it:service:openserver:1"
-            service_action = "getopenserverPort"
-            service_control = "upnp/pwdControl"
-            soap_body = _get_soap_body(service_ns, service_action)
-            soap_action = f"{service_ns}#{service_action}"
-            headers = {
-                "SOAPAction": f'"{soap_action}"',
-                "Host": f"{host}",
-                "Content-Type": "text/xml",
-                "Content-Length": str(len(soap_body)),
-            }
-
-            ctrl_url = f"{scheme}://{host}/{service_control}"
-            resp = await session.post(ctrl_url, data=soap_body, headers=headers)
-            soap_response = xml.dom.minidom.parseString(
-                await resp.text()
-            ).documentElement
-            await session.close()
-
-        return int(soap_response.getElementsByTagName("Port")[0].childNodes[0].data)
-    except aiohttp.client_exceptions.ServerDisconnectedError:
-        return 20000
-    except aiohttp.client_exceptions.ClientOSError:
+        root = await _fetch_xml(
+            f"{parsed.scheme}://{parsed.netloc}/upnp/pwdControl",
+            method="POST", data=_get_soap_body(namespace, action),
+            headers={"SOAPAction": f'"{namespace}#{action}"', "Content-Type": "text/xml"},
+        )
+        port = int(_xml_text(root, "Port") or "")
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid OpenWebNet port")
+        return port
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError, ET.ParseError):
+        # Older gateways do not expose this SOAP action; OpenWebNet defaults to 20000.
         return 20000
 
 
 async def _get_scpd_details(scpd_location: str) -> dict:
-
-    discovery_info = dict()
-
-    async with aiohttp.ClientSession() as session:
-        scpd_response = await session.get(scpd_location)
-        scpd_xml = xml.dom.minidom.parseString(
-            await scpd_response.text()
-        ).documentElement
-
-        discovery_info["deviceType"] = (
-            scpd_xml.getElementsByTagName("deviceType")[0].childNodes[0].data
-        )
-        discovery_info["friendlyName"] = (
-            scpd_xml.getElementsByTagName("friendlyName")[0].childNodes[0].data
-        )
-        discovery_info["manufacturer"] = (
-            scpd_xml.getElementsByTagName("manufacturer")[0].childNodes[0].data
-        )
-        discovery_info["manufacturerURL"] = (
-            scpd_xml.getElementsByTagName("manufacturerURL")[0].childNodes[0].data
-        )
-        discovery_info["modelName"] = (
-            scpd_xml.getElementsByTagName("modelName")[0].childNodes[0].data
-        )
-        discovery_info["modelNumber"] = (
-            scpd_xml.getElementsByTagName("modelNumber")[0].childNodes[0].data
-        )
-        # discovery_info["presentationURL"] = (
-        #     scpd_xml.getElementsByTagName("presentationURL")[0].childNodes[0].data
-        # )  ## bticino did not populate this field
-        discovery_info["serialNumber"] = (
-            scpd_xml.getElementsByTagName("serialNumber")[0].childNodes[0].data
-        )
-        discovery_info["UDN"] = (
-            scpd_xml.getElementsByTagName("UDN")[0].childNodes[0].data
-        )
-
-        discovery_info["port"] = await get_port(scpd_location)
-
-        await session.close()
-
-    return discovery_info
+    root = await _fetch_xml(scpd_location)
+    details = {name: _xml_text(root, name) for name in (
+        "deviceType", "friendlyName", "manufacturer", "manufacturerURL", "modelName",
+        "modelNumber", "serialNumber", "UDN",
+    )}
+    if not details["serialNumber"] or not details["modelName"]:
+        raise ValueError("UPnP description lacks gateway identity")
+    details["port"] = await get_port(scpd_location)
+    return details
 
 
 async def find_gateways() -> list:
-
-    return_list = list()
-
-    # Start the asyncio loop.
     loop = asyncio.get_running_loop()
-    recvq = asyncio.Queue()
-    excq = asyncio.Queue()
-
-    search_request = bytes(
-        SSDPRequest(
-            "M-SEARCH",
-            headers={
-                "MX": "2",
-                "ST": "upnp:rootdevice",
-                "MAN": '"ssdp:discover"',
-                "HOST": "239.255.255.250:1900",
-                "Content-Length": "0",
-            },
-        )
+    recvq = asyncio.Queue(maxsize=128)
+    excq = asyncio.Queue(maxsize=8)
+    request = bytes(SSDPRequest("M-SEARCH", headers={
+        "MX": "2", "ST": "upnp:rootdevice", "MAN": '"ssdp:discover"',
+        "HOST": "239.255.255.250:1900", "Content-Length": "0",
+    }))
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: SimpleServiceDiscoveryProtocol(recvq, excq),
+        family=socket.AF_INET, local_addr=("0.0.0.0", 0),
     )
-
-    (
-        transport,
-        protocol,  # pylint: disable=unused-variable
-    ) = await loop.create_datagram_endpoint(
-        lambda: SimpleServiceDiscoveryProtocol(recvq, excq), family=socket.AF_INET
-    )
-    transport.sendto(search_request, ("239.255.255.250", 1900))
     try:
+        transport.sendto(request, ("239.255.255.250", 1900))
         await asyncio.sleep(2)
     finally:
         transport.close()
-
+    if not excq.empty() and recvq.empty():
+        raise excq.get_nowait()
+    gateways = []
+    seen = set()
     while not recvq.empty():
-        discovery_info = await recvq.get()
-        discovery_info.update(await _get_scpd_details(discovery_info["ssdp_location"]))
+        info = recvq.get_nowait()
+        key = (info["address"], info["ssdp_location"])
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            info.update(await _get_scpd_details(info["ssdp_location"]))
+        except (aiohttp.ClientError, OSError, TimeoutError, ValueError, ET.ParseError):
+            _LOGGER.debug("Ignoring unavailable or malformed UPnP description")
+            continue
+        gateways.append(info)
+    return gateways
 
-        return_list.append(discovery_info)
 
-    return return_list
-
-
-async def get_gateway(address: str) -> dict:
-    _local_gateways = await find_gateways()
-    for _gateway in _local_gateways:
-        if _gateway["address"] == address:
-            return _gateway
-
-
-if __name__ == "__main__":
-    local_gateways = asyncio.run(find_gateways())
-
-    for gateway in local_gateways:
-        print(f"Address: {gateway['address']}")
-        print(f"Port: {gateway['port']}")
-        print(f"Manufacturer: {gateway['manufacturer']}")
-        print(f"Model: {gateway['modelName']}")
-        print(f"Firmware: {gateway['modelNumber']}")
-        print(f"Serial: {gateway['serialNumber']}")
-        print()
+async def get_gateway(address: str) -> dict | None:
+    return next((gateway for gateway in await find_gateways() if gateway["address"] == address), None)

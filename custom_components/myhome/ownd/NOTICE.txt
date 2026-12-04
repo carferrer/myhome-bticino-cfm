@@ -15,6 +15,13 @@ timeouts, deterministic socket cleanup, cancellation support, transport errors
 propagated to the integration's reconnection loop, malformed-event handling,
 and fan-coil speed commands and reports. Changes are maintained in this repo.
 
+Protocol audit on 2026-12-04: strict legacy/SHA authentication state machine,
+cryptographic nonces, credential-safe diagnostics, serialized command exchanges,
+SSDP/UPnP parsing and resource limits, robust message parsing, temperature signs,
+energy query/date/address corrections, timezone-aware clock commands, and input
+validation. Detailed findings and regression scope: docs/ownd-review.md in the
+repository. Tests use simulated gateways and do not operate physical devices.
+
 Fan protocol references:
 https://developer.legrand.com/uploads/2019/12/WHO_4.pdf
 https://openwebnet4j.github.io/javadocs/org/openwebnet4j/message/Thermoregulation.html

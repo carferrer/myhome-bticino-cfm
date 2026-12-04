@@ -3,8 +3,7 @@
 import asyncio
 import hmac
 import hashlib
-import string
-import random
+import secrets
 import logging
 from typing import Union
 from urllib.parse import urlparse
@@ -121,18 +120,24 @@ class OWNGateway:
     @classmethod
     async def get_first_available_gateway(cls, password: str = None):
         local_gateways = await find_gateways()
-        local_gateways[0]["password"] = password
+        if not local_gateways:
+            raise ConnectionError("No OpenWebNet gateway found")
+        local_gateways[0] = {**local_gateways[0], "password": password}
         return cls(local_gateways[0])
 
     @classmethod
     async def find_from_address(cls, address: str):
         if address is not None:
-            return cls(await get_gateway(address))
+            info = await get_gateway(address)
+            if info is None:
+                raise ConnectionError("OpenWebNet gateway not found at the requested address")
+            return cls(info)
         else:
             return await cls.get_first_available_gateway()
 
     @classmethod
     async def build_from_discovery_info(cls, discovery_info: dict):
+        discovery_info = dict(discovery_info)
         if (
             ("address" not in discovery_info or discovery_info["address"] is None)
             and "ssdp_location" in discovery_info
@@ -142,14 +147,17 @@ class OWNGateway:
                 discovery_info["ssdp_location"]
             ).hostname
 
-        if "port" in discovery_info and discovery_info["port"] is None:
+        if discovery_info.get("port") is None:
             if (
                 "ssdp_location" in discovery_info
                 and discovery_info["ssdp_location"] is not None
             ):
                 discovery_info["port"] = await get_port(discovery_info["ssdp_location"])
             elif "address" in discovery_info and discovery_info["address"] is not None:
-                return await cls.find_from_address(discovery_info["address"])
+                found = await get_gateway(discovery_info["address"])
+                if found is None:
+                    raise ConnectionError("OpenWebNet gateway not found")
+                return cls({**found, **{key: value for key, value in discovery_info.items() if value is not None}})
             else:
                 return await cls.get_first_available_gateway(
                     password=discovery_info["password"]
@@ -238,16 +246,21 @@ class OWNSession:
         await self.close()
         connected = False
         try:
+            if self._gateway is None or not self._gateway.address:
+                raise ConnectionError("A gateway address is required")
+            port = int(self._gateway.port)
+            if not 1 <= port <= 65535:
+                raise ValueError("Invalid gateway port")
             async with asyncio.timeout(10):
                 self._stream_reader, self._stream_writer = await asyncio.open_connection(
-                    self._gateway.address, self._gateway.port
+                    self._gateway.address, port, limit=4096
                 )
                 result = await self._negotiate()
             connected = isinstance(result, dict) and result.get("Success") is True
             return result if isinstance(result, dict) else {
                 "Success": False, "Message": "cannot_connect"
             }
-        except (ValueError, UnicodeError, IndexError) as err:
+        except (ValueError, TypeError, UnicodeError, IndexError) as err:
             raise ConnectionError("Invalid OpenWebNet handshake") from err
         finally:
             if not connected:
@@ -266,219 +279,78 @@ class OWNSession:
             except (OSError, TimeoutError):
                 self._logger.debug("Socket did not close cleanly")
 
-    async def _negotiate(self) -> dict:
-        type_id = 0 if self._type == "command" else 1
-        error = False
-        error_message = None
+    async def _read_frame(self) -> bytes:
+        """Treat oversized frames as a broken connection, not a stuck buffer."""
+        if self._stream_reader is None:
+            raise ConnectionError("Session is not connected")
+        try:
+            return await self._stream_reader.readuntil(self.SEPARATOR)
+        except asyncio.LimitOverrunError as err:
+            raise ConnectionError("OpenWebNet frame exceeds stream limit") from err
 
-        self._logger.debug(
-            "%s Negotiating %s session.", self._gateway.log_id, self._type
-        )
-
-        self._stream_writer.write(f"*99*{type_id}##".encode())
+    async def _write_frame(self, frame: str) -> None:
+        self._stream_writer.write(frame.encode("ascii"))
         await self._stream_writer.drain()
 
-        raw_response = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
-        resulting_message = OWNSignaling(raw_response.decode())
-        # self._logger.debug("%s Reply: `%s`", self._gateway.log_id, resulting_message)
+    async def _read_signal(self):
+        return OWNSignaling((await self._read_frame()).decode("ascii"))
 
-        if resulting_message.is_nack():
-            self._logger.error(
-                "%s Error while opening %s session.", self._gateway.log_id, self._type
-            )
-            error = True
-            error_message = "connection_refused"
+    async def _negotiate(self) -> dict:
+        """Accept only the documented greeting, challenge and confirmation sequence."""
+        failure = {"Success": False, "Message": "cannot_connect"}
+        greeting = await self._read_signal()
+        if not greeting.is_ack():
+            return failure
+        await self._write_frame(f"*99*{0 if self._type == 'command' else 1}##")
+        challenge = await self._read_signal()
+        if challenge.is_ack():
+            return {"Success": True, "Message": None}
+        if not (challenge.is_nonce() or challenge.is_sha()):
+            await self._write_frame("*#*0##")
+            return failure
+        if self._gateway.password is None:
+            await self._write_frame("*#*0##")
+            return {"Success": False, "Message": "password_required"}
+        password = str(self._gateway.password)
+        if challenge.is_nonce():
+            try:
+                encoded = self._get_own_password(password, challenge.nonce)
+            except ValueError:
+                return {"Success": False, "Message": "password_error"}
+            await self._write_frame(f"*#{encoded}##")
+            response = await self._read_signal()
+            return {"Success": response.is_ack(), "Message": None if response.is_ack() else "password_error"}
 
-        raw_response = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
-        resulting_message = OWNSignaling(raw_response.decode())
-        if resulting_message.is_nack():
-            error = True
-            error_message = "negotiation_refused"
-            self._logger.debug(
-                "%s Reply: `%s`", self._gateway.log_id, resulting_message
-            )
-            self._logger.error(
-                "%s Error while opening %s session.", self._gateway.log_id, self._type
-            )
-        elif resulting_message.is_sha():
-            self._logger.debug(
-                "%s Received SHA challenge: `%s`",
-                self._gateway.log_id,
-                resulting_message,
-            )
-            if self._gateway.password is None:
-                error = True
-                error_message = "password_required"
-                self._logger.warning(
-                    "%s Connection requires a password but none was provided.",
-                    self._gateway.log_id,
-                )
-                self._stream_writer.write("*#*0##".encode())
-                await self._stream_writer.drain()
-            else:
-                method = "sha"
-                if resulting_message.is_sha_1():
-                    # self._logger.debug("%s Detected SHA-1 method.", self._gateway.log_id)
-                    method = "sha1"
-                elif resulting_message.is_sha_256():
-                    # self._logger.debug("%s Detected SHA-256 method.", self._gateway.log_id)
-                    method = "sha256"
-                self._logger.debug(
-                    "%s Accepting %s challenge, initiating handshake.",
-                    self._gateway.log_id,
-                    method,
-                )
-                self._stream_writer.write("*#*1##".encode())
-                await self._stream_writer.drain()
-                raw_response = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
-                resulting_message = OWNSignaling(raw_response.decode())
-                if resulting_message.is_nonce():
-                    server_random_string_ra = resulting_message.nonce
-                    # self._logger.debug("%s Received Ra.", self._gateway.log_id)
-                    key = "".join(random.choices(string.digits, k=56))
-                    client_random_string_rb = self._hex_string_to_int_string(
-                        hmac.new(key=key.encode(), digestmod=method).hexdigest()
-                    )
-                    # self._logger.debug("%s Generated Rb.", self._gateway.log_id)
-                    hashed_password = f"*#{client_random_string_rb}*{self._encode_hmac_password(method=method, password=self._gateway.password, nonce_a=server_random_string_ra, nonce_b=client_random_string_rb)}##"  # pylint: disable=line-too-long
-                    self._logger.debug(
-                        "%s Sending %s session password.",
-                        self._gateway.log_id,
-                        self._type,
-                    )
-                    self._stream_writer.write(hashed_password.encode())
-                    await self._stream_writer.drain()
-                    try:
-                        raw_response = await asyncio.wait_for(
-                            self._stream_reader.readuntil(OWNSession.SEPARATOR),
-                            timeout=5,
-                        )
-                        resulting_message = OWNSignaling(raw_response.decode())
-                        if resulting_message.is_nack():
-                            error = True
-                            error_message = "password_error"
-                            self._logger.error(
-                                "%s Password error while opening %s session.",
-                                self._gateway.log_id,
-                                self._type,
-                            )
-                        elif resulting_message.is_nonce():
-                            # self._logger.debug(
-                            #     "%s Received HMAC response.", self._gateway.log_id
-                            # )
-                            hmac_response = resulting_message.nonce
-                            if hmac_response == self._decode_hmac_response(
-                                method=method,
-                                password=self._gateway.password,
-                                nonce_a=server_random_string_ra,
-                                nonce_b=client_random_string_rb,
-                            ):
-                                # self._logger.debug(
-                                #     "%s Server identity confirmed.", self._gateway.log_id
-                                # )
-                                self._stream_writer.write("*#*1##".encode())
-                                await self._stream_writer.drain()
-                                self._logger.debug(
-                                    "%s Session established successfully.", self._gateway.log_id
-                                )
-                            else:
-                                self._logger.error(
-                                    "%s Server identity could not be confirmed.",
-                                    self._gateway.log_id,
-                                )
-                                self._stream_writer.write("*#*0##".encode())
-                                await self._stream_writer.drain()
-                                error = True
-                                error_message = "negociation_error"
-                                self._logger.error(
-                                    "%s Error while opening %s session: HMAC authentication failed.",
-                                    self._gateway.log_id,
-                                    self._type,
-                                )
-                    except asyncio.IncompleteReadError:
-                        error = True
-                        error_message = "password_error"
-                        self._logger.error(
-                            "%s Password error while opening %s session.",
-                            self._gateway.log_id,
-                            self._type,
-                        )
-                    except asyncio.TimeoutError:
-                        error = True
-                        error_message = "password_error"
-                        self._logger.error(
-                            "%s Password timeout error while opening %s session.",
-                            self._gateway.log_id,
-                            self._type,
-                        )
-        elif resulting_message.is_nonce():
-            self._logger.debug(
-                "%s Received nonce: `%s`", self._gateway.log_id, resulting_message
-            )
-            if self._gateway.password is not None:
-                hashed_password = f"*#{self._get_own_password(self._gateway.password, resulting_message.nonce)}##"  # pylint: disable=line-too-long
-                self._logger.debug(
-                    "%s Sending %s session password.", self._gateway.log_id, self._type
-                )
-                self._stream_writer.write(hashed_password.encode())
-                await self._stream_writer.drain()
-                raw_response = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
-                resulting_message = OWNSignaling(raw_response.decode())
-                # self._logger.debug("%s Reply: `%s`", self._gateway.log_id, resulting_message)
-                if resulting_message.is_nack():
-                    error = True
-                    error_message = "password_error"
-                    self._logger.error(
-                        "%s Password error while opening %s session.",
-                        self._gateway.log_id,
-                        self._type,
-                    )
-                elif resulting_message.is_ack():
-                    self._logger.debug(
-                        "%s %s session established successfully.",
-                        self._gateway.log_id,
-                        self._type.capitalize(),
-                    )
-            else:
-                error = True
-                error_message = "password_error"
-                self._logger.error(
-                    "%s Connection requires a password but none was provided for %s session.",
-                    self._gateway.log_id,
-                    self._type,
-                )
-        elif resulting_message.is_ack():
-            # self._logger.debug("%s Reply: `%s`", self._gateway.log_id, resulting_message)
-            self._logger.debug(
-                "%s %s session established successfully.",
-                self._gateway.log_id,
-                self._type.capitalize(),
-            )
-        else:
-            error = True
-            error_message = "negotiation_failed"
-            self._logger.debug(
-                "%s Unexpected message during negotiation: %s",
-                self._gateway.log_id,
-                resulting_message,
-            )
-
-        return {"Success": not error, "Message": error_message}
+        # Legrand HMAC specification: a SHA digest of the ASCII hex strings,
+        # not Python's hmac construction. Each hex nibble is sent as two digits.
+        method = "sha1" if challenge.is_sha_1() else "sha256"
+        await self._write_frame("*#*1##")
+        nonce = await self._read_signal()
+        expected_length = hashlib.new(method).digest_size * 4
+        if not nonce.is_nonce() or len(nonce.nonce) != expected_length:
+            return failure
+        self._int_string_to_hex_string(nonce.nonce)  # Validate each encoded nibble.
+        nonce_b = self._hex_string_to_int_string(secrets.token_hex(expected_length // 4))
+        encoded = self._encode_hmac_password(method, password, nonce.nonce, nonce_b)
+        await self._write_frame(f"*#{nonce_b}*{encoded}##")
+        response = await self._read_signal()
+        expected = self._decode_hmac_response(method, password, nonce.nonce, nonce_b)
+        valid = response.is_nonce() and hmac.compare_digest(response.nonce, expected)
+        await self._write_frame("*#*1##" if valid else "*#*0##")
+        return {"Success": valid, "Message": None if valid else "password_error"}
 
     def _get_own_password(self, password, nonce, test=False):
         start = True
         num1 = 0
         num2 = 0
         password = int(password)
-        if test:
-            print("password: %08x" % (password))
+        if not 0 <= password <= 0xFFFFFFFF or not nonce or not nonce.isascii() or not nonce.isdigit():
+            raise ValueError("Invalid legacy password or nonce")
         for character in nonce:
             if character != "0":
                 if start:
                     num2 = password
                 start = False
-            if test:
-                print("c: %s num1: %08x num2: %08x" % (character, num1, num2))
             if character == "1":
                 num1 = (num2 & 0xFFFFFF80) >> 7
                 num2 = num2 << 25
@@ -516,8 +388,6 @@ class OWNSession:
             num2 &= 0xFFFFFFFF
             if character not in "09":
                 num1 |= num2
-            if test:
-                print("     num1: %08x num2: %08x" % (num1, num2))
             num2 = num1
         return num1
 
@@ -574,6 +444,10 @@ class OWNSession:
             return None
 
     def _int_string_to_hex_string(self, int_string: str) -> str:
+        if not int_string or len(int_string) % 2 or not int_string.isascii() or not int_string.isdigit():
+            raise ValueError("Invalid encoded hexadecimal string")
+        if any(int(int_string[i:i+2]) > 15 for i in range(0, len(int_string), 2)):
+            raise ValueError("Invalid encoded hexadecimal digit")
         hex_string = ""
         for i in range(0, len(int_string), 2):
             hex_string += f"{int(int_string[i:i+2]):x}"
@@ -593,13 +467,17 @@ class OWNEventSession(OWNSession):
     @classmethod
     async def connect_to_gateway(cls, gateway: OWNGateway):
         connection = cls(gateway)
-        await connection.connect()
+        result = await connection.connect()
+        if not result.get("Success"):
+            await connection.close()
+            raise ConnectionError("Could not establish event session")
+        return connection
 
     async def get_next(self) -> Union[OWNMessage, str]:
         """Read a frame; transport failures are handled by the integration."""
         if self._stream_reader is None:
             raise ConnectionError("Event session is not connected")
-        data = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
+        data = await self._read_frame()
         decoded = data.decode(errors="replace")
         try:
             message = OWNMessage.parse(decoded)
@@ -612,19 +490,37 @@ class OWNEventSession(OWNSession):
 class OWNCommandSession(OWNSession):
     def __init__(self, gateway: OWNGateway = None, logger: logging.Logger = None):
         super().__init__(gateway=gateway, connection_type="command", logger=logger)
+        self._command_lock = asyncio.Lock()
 
     @classmethod
     async def send_to_gateway(cls, message: str, gateway: OWNGateway):
-        connection = cls(gateway)
-        await connection.connect()
-        await connection.send(message)
+        connection = await cls.connect_to_gateway(gateway)
+        try:
+            return await connection.send(message)
+        finally:
+            await connection.close()
 
     @classmethod
     async def connect_to_gateway(cls, gateway: OWNGateway):
         connection = cls(gateway)
-        await connection.connect()
+        result = await connection.connect()
+        if not result.get("Success"):
+            await connection.close()
+            raise ConnectionError("Could not establish command session")
+        return connection
 
     async def send(self, message, is_status_request: bool = False):
+        """Serialize complete request/response exchanges and discard failed streams."""
+        if not OWNMessage(str(message)).is_valid:
+            raise ValueError("Expected one valid OpenWebNet command")
+        async with self._command_lock:
+            try:
+                return await self._send(message, is_status_request)
+            except (OSError, EOFError, ValueError, UnicodeError, asyncio.CancelledError):
+                await self.close()
+                raise
+
+    async def _send(self, message, is_status_request: bool = False):
         """Bound ACK waits and NACK retries; never replay an unacknowledged write."""
         if self._stream_writer is None or self._stream_reader is None:
             raise ConnectionError("Command session is not connected")
@@ -633,7 +529,7 @@ class OWNCommandSession(OWNSession):
                 self._stream_writer.write(str(message).encode())
                 await self._stream_writer.drain()
                 while True:
-                    raw = await self._stream_reader.readuntil(OWNSession.SEPARATOR)
+                    raw = await self._read_frame()
                     response = OWNMessage.parse(raw.decode())
                     if isinstance(response, OWNSignaling):
                         break
