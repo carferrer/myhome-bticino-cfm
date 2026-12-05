@@ -54,6 +54,7 @@ def handler(config_entry):
 
 async def prepare(hass, config_entry):
     hass.config_entries = ConfigEntries(hass, {})
+    await hass.config_entries.async_initialize()
     hass.config_entries._entries[config_entry.entry_id] = config_entry
     dr.async_setup(hass)
     await dr.async_load(hass)
@@ -89,7 +90,7 @@ def snapshot(hass):
         e.disabled_by, e.hidden_by, e.icon, e.area_id, e.labels)
         for e in er.async_get(hass).entities.values()}
     devices = {d.id: (d.identifiers, d.name, d.name_by_user, d.disabled_by, d.area_id)
-        for d in dr.async_get(hass).devices.values()}
+        for d in dr.async_get(hass).async_get_devices()}
     return entities, devices
 
 

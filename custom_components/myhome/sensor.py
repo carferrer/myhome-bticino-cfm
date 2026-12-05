@@ -109,7 +109,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 # Reuse an older registry ID instead of rewriting it during setup.
                 power = _sensors[-1]
                 ent_reg = er.async_get(hass)
-                if ent_reg.async_get_entity_id(PLATFORM, DOMAIN, power.unique_id) is None:
+                # Entity.unique_id is cached: choose the ID before first access.
+                if ent_reg.async_get_entity_id(PLATFORM, DOMAIN, power._attr_unique_id) is None:
                     for legacy_id in (f"{config_entry.data[CONF_MAC]}-{_sensor}", _sensor, f"{_sensor}-power"):
                         entity_id = ent_reg.async_get_entity_id(PLATFORM, DOMAIN, legacy_id)
                         if entity_id is not None and ent_reg.async_get(entity_id).config_entry_id == config_entry.entry_id:
