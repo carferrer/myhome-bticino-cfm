@@ -1,0 +1,30 @@
+Bundled OWNd protocol implementation
+
+Original project: https://github.com/anotherjulien/OWNd
+Source fork: https://github.com/carferrer/myhome-OWNd
+Source commit: 30140ed1780f0bd8eceddb5c08818f68696ea3a6
+Bundled on: 2026-12-04
+
+The __init__.py, connection.py, discovery.py and message.py modules originate
+from that commit. Their original LGPL-3.0 license is retained in LICENSE;
+COPYING contains the accompanying GNU GPL version 3 terms. Existing author
+attributions are retained. The rest of the integration keeps its own license.
+
+Local modifications: private package imports, bounded connection and command
+timeouts, deterministic socket cleanup, cancellation support, transport errors
+propagated to the integration's reconnection loop, malformed-event handling,
+and fan-coil speed commands and reports. Changes are maintained in this repo.
+
+Protocol audit on 2026-12-04: strict legacy/SHA authentication state machine,
+cryptographic nonces, credential-safe diagnostics, serialized command exchanges,
+SSDP/UPnP parsing and resource limits, robust message parsing, temperature signs,
+energy query/date/address corrections, timezone-aware clock commands, and input
+validation. Detailed findings and regression scope: docs/ownd-review.md in the
+repository. Tests use simulated gateways and do not operate physical devices.
+
+Fan protocol references:
+https://developer.legrand.com/uploads/2019/12/WHO_4.pdf
+https://openwebnet4j.github.io/javadocs/org/openwebnet4j/message/Thermoregulation.html
+
+This package is included in HACS installations and release ZIP files. Installing
+the integration no longer downloads or installs a separate OWNd Git repository.

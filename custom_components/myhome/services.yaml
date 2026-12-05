@@ -30,5 +30,6 @@ start_sending_instant_power:
       example: "sensor.general_power"
     duration:
       name: Duration
-      description: For how long the instant power information will be sent.
+      description: Minutes to send instant power information (1–255). Defaults to 60.
+      default: 60
       example: "60"

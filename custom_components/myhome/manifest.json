@@ -5,11 +5,14 @@
     "@carferrer"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/carferrer/MyHOME",
+  "documentation": "https://github.com/carferrer/myhome-bticino-cfm",
   "integration_type": "hub",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/carferrer/MyHOME/issues",
-  "requirements": ["git+https://github.com/carferrer/myhome-OWNd.git#OWNd==2026.09.06"],
+  "issue_tracker": "https://github.com/carferrer/myhome-bticino-cfm/issues",
+  "requirements": [
+    "python-dateutil==2.9.0.post0",
+    "pytz==2026.6"
+  ],
   "ssdp": [
     {
       "st": "upnp:rootdevice",

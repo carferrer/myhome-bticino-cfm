@@ -20,7 +20,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 
-from OWNd.message import (
+from .ownd.message import (
     OWNHeatingEvent,
     OWNHeatingCommand,
     CLIMATE_MODE_OFF,
@@ -35,6 +35,7 @@ from OWNd.message import (
     MESSAGE_TYPE_MODE,
     MESSAGE_TYPE_MODE_TARGET,
     MESSAGE_TYPE_ACTION,
+    MESSAGE_TYPE_FAN_SPEED,
 )
 
 from .const import (
@@ -54,6 +55,8 @@ from .const import (
 )
 from .myhome_device import MyHOMEEntity
 from .gateway import MyHOMEGatewayHandler
+
+FAN_SPEEDS = {FAN_AUTO: 0, FAN_LOW: 1, FAN_MEDIUM: 2, FAN_HIGH: 3, FAN_OFF: 15}
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
@@ -141,7 +144,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         self._standalone = standalone
         self._central = True if self._where == "#0" else central
 
-        self._attr_temperature_unit = UnitOfTemperature.CELSIUS
+        self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
         self._attr_precision = 0.1
         self._attr_target_temperature_step = 0.5
         self._attr_min_temp = 5
@@ -166,7 +169,7 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
             self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
             self._attr_fan_modes = [FAN_AUTO, FAN_LOW, FAN_MEDIUM, FAN_HIGH, FAN_OFF]
 
-        self._attr_current_temperature = None
+        self._attr_native_current_temperature = None
         self._attr_current_humidity = None
         self._target_temperature = None
         self._local_offset = 0
@@ -185,9 +188,13 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
         await self._gateway_handler.send_status_request(
             OWNHeatingCommand.status(self._where)
         )
+        if self._fan:
+            await self._gateway_handler.send_status_request(
+                OWNHeatingCommand.get_fan_speed(self._where)
+            )
 
     @property
-    def target_temperature(self) -> float:
+    def native_target_temperature(self) -> float:
         if self._local_target_temperature is not None:
             return self._local_target_temperature
         else:
@@ -232,9 +239,16 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
                     )
                 )
 
-    # async def async_set_fan_mode(self, fan_mode):
-    #     """Set new target fan mode."""
-    #     pass
+    async def async_set_fan_mode(self, fan_mode):
+        """Set the zone fan speed and query the state confirmed by the device."""
+        if not self._fan or fan_mode not in FAN_SPEEDS:
+            raise ValueError("Unsupported fan mode")
+        await self._gateway_handler.send(
+            OWNHeatingCommand.set_fan_speed(self._where, FAN_SPEEDS[fan_mode])
+        )
+        await self._gateway_handler.send_status_request(
+            OWNHeatingCommand.get_fan_speed(self._where)
+        )
 
     async def async_set_temperature(self, **kwargs):
         """Set new target temperature."""
@@ -272,13 +286,20 @@ class MyHOMEClimate(MyHOMEEntity, ClimateEntity):
 
     def handle_event(self, message: OWNHeatingEvent):
         """Handle an event message."""
-        if message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
+        if message.message_type == MESSAGE_TYPE_FAN_SPEED:
+            if not self._fan:
+                return
+            self._attr_fan_mode = next(
+                (mode for mode, speed in FAN_SPEEDS.items() if speed == message.fan_speed),
+                None,
+            )
+        elif message.message_type == MESSAGE_TYPE_MAIN_TEMPERATURE:
             LOGGER.info(
                 "%s %s",
                 self._gateway_handler.log_id,
                 message.human_readable_log,
             )
-            self._attr_current_temperature = message.main_temperature
+            self._attr_native_current_temperature = message.main_temperature
         elif message.message_type == MESSAGE_TYPE_MAIN_HUMIDITY:
             LOGGER.info(
                 "%s %s",

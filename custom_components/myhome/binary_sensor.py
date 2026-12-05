@@ -11,9 +11,10 @@ from homeassistant.const import (
     CONF_ENTITIES,
     STATE_ON,
 )
+from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from OWNd.message import (
+from .ownd.message import (
     OWNDryContactEvent,
     OWNDryContactCommand,
     OWNLightingCommand,
@@ -149,6 +150,11 @@ class MyHOMEDryContact(MyHOMEEntity, BinarySensorEntity):
         self._attr_is_on = False
         self._attr_extra_state_attributes = {"Sensor": f"({self._where[0]}){self._where[1:]}"}
 
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
+
     async def async_added_to_hass(self):
         """When entity is added to hass."""
         self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][self._platform][self._device_id][CONF_ENTITIES][self._attr_device_class] = self
@@ -213,6 +219,11 @@ class MyHOMEAuxiliary(MyHOMEEntity, BinarySensorEntity):
 
         self._attr_is_on = False
         self._attr_extra_state_attributes = {"Auxiliary channel": self._where}
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""
@@ -282,6 +293,11 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity, RestoreEntity):
             "Timeout": self._timeout.total_seconds(),
             "Sensitivity": PIR_SENSITIVITY[1],
         }
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep gateway routing: it uses device IDs, independent of entity IDs."""
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self):
         """When entity is added to hass."""

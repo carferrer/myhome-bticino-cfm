@@ -1,0 +1,2193 @@
+""" This module contains OpenWebNet messages definition """  # pylint: disable=too-many-lines
+
+from __future__ import annotations
+
+import datetime
+import re
+from typing import Optional
+
+from dateutil.relativedelta import relativedelta
+import pytz
+
+MESSAGE_TYPE_ACTIVE_POWER = "active_power"
+MESSAGE_TYPE_ENERGY_TOTALIZER = "energy_totalizer"
+MESSAGE_TYPE_HOURLY_CONSUMPTION = "hourly_consumption"
+MESSAGE_TYPE_DAILY_CONSUMPTION = "daily_consumption"
+MESSAGE_TYPE_MONTHLY_CONSUMPTION = "monthly_consumption"
+MESSAGE_TYPE_CURRENT_DAY_CONSUMPTION = "current_day_partial_consumption"
+MESSAGE_TYPE_CURRENT_MONTH_CONSUMPTION = "current_month_partial_consumption"
+MESSAGE_TYPE_MAIN_TEMPERATURE = "main_temperature"
+MESSAGE_TYPE_MAIN_HUMIDITY = "main_humidity"
+MESSAGE_TYPE_SECONDARY_TEMPERATURE = "secondary_temperature"
+MESSAGE_TYPE_TARGET_TEMPERATURE = "target_temperature"
+MESSAGE_TYPE_LOCAL_OFFSET = "local_offset"
+MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE = "local_targer_temperature"
+MESSAGE_TYPE_MODE = "hvac_mode"
+MESSAGE_TYPE_MODE_TARGET = "hvac_mode_target"
+MESSAGE_TYPE_ACTION = "hvac_action"
+MESSAGE_TYPE_FAN_SPEED = "fan_speed"
+MESSAGE_TYPE_MOTION = "motion_detected"
+MESSAGE_TYPE_PIR_SENSITIVITY = "pir_sensitivity"
+MESSAGE_TYPE_ILLUMINANCE = "illuminance_value"
+MESSAGE_TYPE_MOTION_TIMEOUT = "motion_timeout"
+
+CLIMATE_MODE_OFF = "off"
+CLIMATE_MODE_HEAT = "heat"
+CLIMATE_MODE_COOL = "cool"
+CLIMATE_MODE_AUTO = "auto"
+
+PIR_SENSITIVITY_MAPPING = ["low", "medium", "high", "very high"]
+
+
+def _temperature(raw: str) -> float:
+    if not re.fullmatch(r"[01][0-9]{3}", raw):
+        raise ValueError("Invalid OpenWebNet temperature")
+    return int(raw[1:]) / 10 * (-1 if raw[0] == "1" else 1)
+
+
+def _integer(value, low, high, name):
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {name}")
+    try:
+        integer = int(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f"Invalid {name}") from err
+    if (isinstance(value, str) and not re.fullmatch(r"[0-9]+", value)) or (not isinstance(value, str) and value != integer):
+        raise ValueError(f"{name} must be an integer")
+    if not low <= integer <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return integer
+
+
+def _energy_where(where):
+    where = str(where)
+    if not re.fullmatch(r"[57][0-9]+(?:#0)?", where):
+        raise ValueError("Invalid energy sensor address")
+    return f"{where}#0" if where.startswith("7") and "#" not in where else where
+
+
+def _past_date(month, day, today):
+    for year in (today.year, today.year - 1):
+        try:
+            date = datetime.date(year, month, day)
+        except ValueError:
+            continue
+        if date <= today:
+            return date
+    raise ValueError("Invalid energy history date")
+
+
+def _timezone_offset(now):
+    seconds = now.utcoffset().total_seconds()
+    if seconds % 3600:
+        raise ValueError("OpenWebNet cannot encode a fractional-hour timezone offset")
+    return f"{0 if seconds >= 0 else 1}{abs(int(seconds)) // 3600:02d}"
+
+
+class OWNMessage:
+    _ACK = re.compile(r"^\*#\*1##$")  #  *#*1##
+    _NACK = re.compile(r"^\*#\*0##$")  #  *#*0##
+    _COMMAND_SESSION = re.compile(r"^\*99\*0##$")  #  *99*0##
+    _EVENT_SESSION = re.compile(r"^\*99\*1##$")  #  *99*1##
+    _NONCE = re.compile(r"^\*#(\d+)##$")  #  *#123456789##
+    _SHA = re.compile(r"^\*98\*(\d)##$")  #  *98*SHA##
+
+    _STATUS = re.compile(
+        r"^\*(?P<who>\d+)\*(?P<what>\d+)(?P<what_param>(?:#\d+)*)\*(?P<where>\*|#?\d+)(?P<where_param>(?:#\d+)*)(?P<av_end>\*)?##$"  # pylint: disable=line-too-long
+    )  #  *WHO*WHAT*WHERE##
+    _STATUS_REQUEST = re.compile(
+        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)##$"
+    )  #  *#WHO*WHERE
+    _DIMENSION_WRITING = re.compile(
+        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*#(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
+    )  #  *#WHO*WHERE*#DIMENSION*VAL1*VALn##
+    _DIMENSION_REQUEST = re.compile(
+        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)##$"
+    )  #  *#WHO*WHERE*DIMENSION##
+    _DIMENSION_REQUEST_REPLY = re.compile(
+        r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
+    )  #  *#WHO*WHERE*DIMENSION*VAL1*VALn##
+
+    """ Base class for all OWN messages """
+
+    def __init__(self, data):
+        self._raw = data
+        self._human_readable_log = self._raw
+        self._family = ""
+        self._who = ""
+        self._where = ""
+        self._is_valid_message = False
+        self._message_type = "UNKNOWN"
+        self._what = self._dimension = None
+        self._what_param = self._where_param = self._dimension_param = []
+        self._dimension_value = None
+        if not isinstance(data, str) or not data.isascii() or len(data) > 4096 or "\n" in data or "\r" in data:
+            return
+
+        if self._STATUS.match(self._raw):
+            self._is_valid_message = True
+            self._match = self._STATUS.match(self._raw)
+            self._family = "EVENT"
+            self._message_type = "STATUS"
+            self._who = int(self._match.group("who"))
+            if self._match.group("av_end") and self._who != 7:
+                self._is_valid_message = False
+                return
+            self._what = int(self._match.group("what"))
+            if self._what == 1000:
+                self._family = "COMMAND_TRANSLATION"
+            self._what_param = self._match.group("what_param").split("#")
+            del self._what_param[0]
+            self._where = self._match.group("where") or ""
+            self._where_param = self._match.group("where_param").split("#")
+            del self._where_param[0]
+            self._dimension = None
+            self._dimension_param = None
+            self._dimension_value = None
+
+        elif self._STATUS_REQUEST.match(self._raw):
+            self._is_valid_message = True
+            self._match = self._STATUS_REQUEST.match(self._raw)
+            self._family = "REQUEST"
+            self._message_type = "STATUS_REQUEST"
+            self._who = int(self._match.group("who"))
+            self._what = None
+            self._what_param = None
+            self._where = self._match.group("where") or ""
+            self._where_param = self._match.group("where_param").split("#")
+            del self._where_param[0]
+            self._dimension = None
+            self._dimension_param = None
+            self._dimension_value = None
+
+        elif self._DIMENSION_REQUEST.match(self._raw):
+            self._is_valid_message = True
+            self._match = self._DIMENSION_REQUEST.match(self._raw)
+            self._family = "REQUEST"
+            self._message_type = "DIMENSION_REQUEST"
+            self._who = int(self._match.group("who"))
+            self._what = None
+            self._what_param = None
+            self._where = self._match.group("where") or ""
+            self._where_param = self._match.group("where_param").split("#")
+            del self._where_param[0]
+            self._dimension = int(self._match.group("dimension"))
+            self._dimension_param = self._match.group("dimension_param").split("#")[1:]
+            self._dimension_value = None
+
+        elif self._DIMENSION_REQUEST_REPLY.match(self._raw):
+            self._is_valid_message = True
+            self._match = self._DIMENSION_REQUEST_REPLY.match(self._raw)
+            self._family = "EVENT"
+            self._message_type = "DIMENSION_REQUEST_REPLY"
+            self._who = int(self._match.group("who"))
+            self._what = None
+            self._what_param = None
+            self._where = self._match.group("where") or ""
+            self._where_param = self._match.group("where_param").split("#")
+            del self._where_param[0]
+            self._dimension = int(self._match.group("dimension"))
+            self._dimension_param = self._match.group("dimension_param").split("#")
+            del self._dimension_param[0]
+            self._dimension_value = self._match.group("dimension_value").split("*")
+            del self._dimension_value[0]
+
+        elif self._DIMENSION_WRITING.match(self._raw):
+            self._is_valid_message = True
+            self._match = self._DIMENSION_WRITING.match(self._raw)
+            self._family = "COMMAND"
+            self._message_type = "DIMENSION_WRITING"
+            self._who = int(self._match.group("who"))
+            self._what = None
+            self._what_param = None
+            self._where = self._match.group("where") or ""
+            self._where_param = self._match.group("where_param").split("#")
+            del self._where_param[0]
+            self._dimension = int(self._match.group("dimension"))
+            self._dimension_param = self._match.group("dimension_param").split("#")
+            del self._dimension_param[0]
+            self._dimension_value = self._match.group("dimension_value").split("*")
+            del self._dimension_value[0]
+
+    @classmethod
+    def parse(cls, data) -> Optional[OWNMessage]:
+        if not isinstance(data, str) or not data.isascii() or len(data) > 4096 or "\n" in data or "\r" in data:
+            return None
+        try:
+            if any(pattern.fullmatch(data) for pattern in (cls._ACK, cls._NACK, cls._COMMAND_SESSION, cls._EVENT_SESSION, cls._NONCE, cls._SHA)):
+                signal = OWNSignaling(data)
+                return signal if signal.is_valid else None
+            base = cls(data)
+            if not base.is_valid:
+                return None
+            if base.who in (1, 2, 15) and base._where_param[:1] == ["4"] and len(base._where_param) < 2:
+                return None
+            if cls._STATUS.fullmatch(data) or cls._DIMENSION_REQUEST_REPLY.fullmatch(data):
+                return OWNEvent.parse(data)
+            return OWNCommand.parse(data)
+        except (ValueError, TypeError, IndexError, AttributeError, OverflowError):
+            # A syntactically valid frame can still have incomplete/invalid payloads.
+            return None
+
+    @property
+    def is_event(self) -> bool:
+        return self._family == "EVENT"
+
+    @property
+    def is_command(self) -> bool:
+        return self._family == "COMMAND"
+
+    @property
+    def is_request(self) -> bool:
+        return self._family == "REQUEST"
+
+    @property
+    def is_translation(self) -> bool:
+        return self._family == "COMMAND_TRANSLATION"
+
+    @property
+    def is_valid(self) -> bool:
+        return self._is_valid_message
+
+    @property
+    def who(self) -> int:
+        """The 'who' ID of the subject of this message"""
+        return self._who
+
+    @property
+    def where(self) -> str:
+        """The 'where' ID of the subject of this message"""
+        return self._where  # [1:] if self._where.startswith('#') else self._where
+
+    @property
+    def interface(self) -> str:
+        """The 'where' parameter corresponding to the bus interface of the subject of this message"""
+        return (
+            self._where_param[1]
+            if self._who in [1, 2, 15]
+            and len(self._where_param) > 1
+            and self._where_param[0] == "4"
+            else None
+        )
+
+    @property
+    def dimension(self) -> str:
+        """The 'where' ID of the subject of this message"""
+        return self._dimension
+
+    @property
+    def entity(self) -> str:
+        """The ID of the subject of this message"""
+        return self.unique_id
+
+    @property
+    def unique_id(self) -> str:
+        """The ID of the subject of this message"""
+        return (
+            f"{self.who}-{self.where}#4#{self.interface}"
+            if self.interface is not None
+            else f"{self.who}-{self.where}"
+        )
+
+    @property
+    def event_content(self) -> dict:
+        _event = {
+            "message": self._raw,
+            "family": self._family.replace("_", " ").capitalize(),
+            "type": self._message_type.replace("_", " ").capitalize(),
+            "who": self._who,
+        }
+        if self._where:
+            _event.update({"where": self._where})
+        if self.interface:
+            _event.update({"interface": self.interface})
+            if self._where_param and len(self._where_param) > 2:
+                _event.update({"where parameters": self._where_param[2:]})
+        elif self._where_param:
+            _event.update({"where parameters": self._where_param})
+        if self._what is not None:
+            _event.update({"what": self._what})
+        if self._what_param:
+            _event.update({"what parameters": self._what_param})
+        if self._dimension is not None:
+            _event.update({"dimension": self._dimension})
+        if self._dimension_param:
+            _event.update({"dimension parameters": self._dimension_param})
+        if self._dimension_value:
+            _event.update({"dimension values": self._dimension_value})
+
+        return _event
+
+    @property
+    def human_readable_log(self) -> str:
+        """A human readable log of the event"""
+        return self._human_readable_log
+
+    @property
+    def _interface_log_text(self) -> str:
+        return f" on interface {self.interface}" if self.interface is not None else ""
+
+    @property
+    def is_general(self) -> bool:
+        if self.who == 1 or self.who == 2:
+            return self._where == "0"
+        else:
+            return False
+
+    @property
+    def is_group(self) -> bool:
+        if self.who == 1 or self.who == 2:
+            if self._where.startswith("#"):
+                return True
+            else:
+                return False
+        else:
+            return False
+
+    @property
+    def is_area(self) -> bool:
+        if self.who == 1 or self.who == 2:
+            try:
+                if (
+                    self._where == "00"
+                    or self._where == "100"
+                    or (
+                        len(self._where) == 1
+                        and int(self._where) > 0
+                        and int(self._where) < 10
+                    )
+                ):
+                    return True
+                else:
+                    return False
+            except ValueError:
+                return False
+        else:
+            return False
+
+    @property
+    def group(self) -> int:
+        if self.is_group:
+            return int(self._where[1:])
+        else:
+            return None
+
+    @property
+    def area(self) -> int:
+        if self.is_area:
+            return 10 if self._where == "100" else int(self._where)
+        else:
+            return None
+
+    def __repr__(self) -> str:
+        return self._raw
+
+    def __str__(self) -> str:
+        return self._raw
+
+
+class OWNEvent(OWNMessage):
+    """
+    This class is a subclass of messages.
+    All messages received during an event session are events.
+    Dividing this in a subclass provides better clarity
+    """
+
+    @classmethod
+    def parse(cls, data) -> Optional[OWNEvent]:
+        _match = re.match(r"^\*#?(?P<who>\d+)\*.+##$", data)
+
+        if _match:
+            _who = int(_match.group("who"))
+
+            if _who == 0:
+                return OWNScenarioEvent(data)
+            elif _who == 1:
+                return OWNLightingEvent(data)
+            elif _who == 2:
+                return OWNAutomationEvent(data)
+            elif _who == 4:
+                return OWNHeatingEvent(data)
+            elif _who == 5:
+                return OWNAlarmEvent(data)
+            elif _who == 9:
+                return OWNAuxEvent(data)
+            elif _who == 13:
+                return OWNGatewayEvent(data)
+            elif _who == 15:
+                return OWNCENEvent(data)
+            elif _who == 17:
+                return OWNSceneEvent(data)
+            elif _who == 18:
+                return OWNEnergyEvent(data)
+            elif _who == 25:
+                _where = OWNMessage(data).where
+                if _where.startswith("2"):
+                    return OWNCENPlusEvent(data)
+                elif _where.startswith("3"):
+                    return OWNDryContactEvent(data)
+            elif _who > 1000:
+                return cls(data)
+
+        return None
+
+
+class OWNScenarioEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._scenario = self._what
+        self._control_panel = self._where
+        self._human_readable_log = f"Scenario {self._scenario} from control panel {self._control_panel} has been launched."  # pylint: disable=line-too-long
+
+    @property
+    def scenario(self):
+        return self._scenario
+
+    @property
+    def control_panel(self):
+        return self._control_panel
+
+
+class OWNLightingEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._type = None
+        self._state = None
+        self._brightness = None
+        self._brightness_preset = None
+        self._transition = None
+        self._timer = None
+        self._blinker = None
+        self._illuminance = None
+        self._motion = False
+        self._pir_sensitivity = None
+        self._motion_timeout = None
+
+        if self._what is not None and self._what != 1000:
+            self._state = self._what
+
+            if self._state == 0:  # Light off
+                self._human_readable_log = (
+                    f"Light {self._where}{self._interface_log_text} is switched off."
+                )
+            elif self._state == 1:  # Light on
+                self._human_readable_log = (
+                    f"Light {self._where}{self._interface_log_text} is switched on."
+                )
+            elif self._state > 1 and self._state < 11:  # Light dimmed to preset value
+                self._brightness_preset = self._state
+                # self._brightness = self._state * 10
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on at brightness level {self._state}."  # pylint: disable=line-too-long
+            elif self._state == 11:  # Timer at 1m
+                self._timer = 60
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 12:  # Timer at 2m
+                self._timer = 120
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 13:  # Timer at 3m
+                self._timer = 180
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 14:  # Timer at 4m
+                self._timer = 240
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 15:  # Timer at 5m
+                self._timer = 300
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 16:  # Timer at 15m
+                self._timer = 900
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 17:  # Timer at 30s
+                self._timer = 30
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state == 18:  # Timer at 0.5s
+                self._timer = 0.5
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._state >= 20 and self._state <= 29:  # Light blinking
+                self._blinker = 0.5 * (self._state - 19)
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is blinking every {self._blinker}s."
+            elif self._state == 34:  # Motion detected
+                self._type = MESSAGE_TYPE_MOTION
+                self._motion = True
+                self._human_readable_log = f"Light/motion sensor {self._where}{self._interface_log_text} detected motion"
+
+        if self._dimension is not None:
+            if self._dimension == 1 or self._dimension == 4:  # Brightness value
+                self._brightness = int(self._dimension_value[0]) - 100
+                self._transition = int(self._dimension_value[1]) if len(self._dimension_value) > 1 and self._dimension_value[1] else None
+                if self._brightness == 0:
+                    self._state = 0
+                    self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched off."
+                else:
+                    self._state = 1
+                    self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on at {self._brightness}%."
+            elif self._dimension == 2:  # Time value
+                self._timer = (
+                    int(self._dimension_value[0]) * 3600
+                    + int(self._dimension_value[1]) * 60
+                    + int(self._dimension_value[2])
+                )
+                self._human_readable_log = f"Light {self._where}{self._interface_log_text} is switched on for {self._timer}s."
+            elif self._dimension == 5:  # PIR sensitivity
+                self._type = MESSAGE_TYPE_PIR_SENSITIVITY
+                self._pir_sensitivity = int(self._dimension_value[0])
+                self._human_readable_log = f"Light/motion sensor {self._where}{self._interface_log_text} PIR sesitivity is {PIR_SENSITIVITY_MAPPING[self._pir_sensitivity]}."  # pylint: disable=line-too-long
+            elif self._dimension == 6:  # Illuminance value
+                self._type = MESSAGE_TYPE_ILLUMINANCE
+                self._illuminance = int(self._dimension_value[0])
+                self._human_readable_log = f"Light/motion sensor {self._where}{self._interface_log_text} detected an illuminance value of {self._illuminance} lx."  # pylint: disable=line-too-long
+            elif self._dimension == 7:  # Motion timeout value
+                self._type = MESSAGE_TYPE_MOTION_TIMEOUT
+                self._motion_timeout = datetime.timedelta(
+                    hours=int(self._dimension_value[0]),
+                    minutes=int(self._dimension_value[1]),
+                    seconds=int(self._dimension_value[2]),
+                )
+                self._human_readable_log = f"Light/motion sensor {self._where}{self._interface_log_text} has timeout set to {self._motion_timeout}."  # pylint: disable=line-too-long
+            elif self._dimension_value is not None:
+                self._human_readable_log = f"Light/motion sensor {self._where}{self._interface_log_text} has sent an unknown dimension {self._dimension}."
+            else:
+                pass
+
+    @property
+    def message_type(self):
+        return self._type
+
+    @property
+    def brightness_preset(self):
+        return self._brightness_preset
+
+    @property
+    def brightness(self):
+        return self._brightness
+
+    @property
+    def transition(self):
+        return self._transition
+
+    @property
+    def is_on(self) -> bool:
+        return None if self._state is None or self._state >= 32 else 0 < self._state < 32
+
+    @property
+    def timer(self):
+        return self._timer
+
+    @property
+    def blinker(self):
+        return self._blinker
+
+    @property
+    def illuminance(self):
+        return self._illuminance
+
+    @property
+    def motion(self) -> bool:
+        return self._motion
+
+    @property
+    def pir_sensitivity(self):
+        return self._pir_sensitivity
+
+    @property
+    def motion_timeout(self) -> datetime.timedelta:
+        return self._motion_timeout
+
+
+class OWNAutomationEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._state = None
+        self._position = None
+        self._priority = None
+        self._info = None
+        self._is_opening = None
+        self._is_closing = None
+        self._is_closed = None
+
+        if self._what is not None and self._what != 1000:
+            self._state = self._what
+
+        if self._dimension is not None:
+            if self._dimension == 10:
+                self._state = int(self._dimension_value[0])
+                self._position = int(self._dimension_value[1])
+                self._priority = int(self._dimension_value[2])
+                self._info = int(self._dimension_value[3])
+
+        if self._state == 0:
+            self._human_readable_log = (
+                f"Cover {self._where}{self._interface_log_text} stopped."
+            )
+            self._is_opening = False
+            self._is_closing = False
+        elif self._state == 10:
+            self._is_opening = False
+            self._is_closing = False
+            if self._position == 0:
+                self._human_readable_log = (
+                    f"Cover {self._where}{self._interface_log_text} is closed."
+                )
+                self._is_closed = True
+            else:
+                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is opened at {self._position}%."
+                self._is_closed = False
+        else:
+            if self._state == 1:
+                self._human_readable_log = (
+                    f"Cover {self._where}{self._interface_log_text} is opening."
+                )
+                self._is_opening = True
+                self._is_closing = False
+            elif self._state == 11 or self._state == 13:
+                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is opening from initial position {self._position}."  # pylint: disable=line-too-long
+                self._is_opening = True
+                self._is_closing = False
+                self._is_closed = False
+            elif self._state == 2:
+                self._human_readable_log = (
+                    f"Cover {self._where}{self._interface_log_text} is closing."
+                )
+                self._is_closing = True
+                self._is_opening = False
+            elif self._state == 12 or self._state == 14:
+                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is closing from initial position {self._position}."  # pylint: disable=line-too-long
+                self._is_closing = True
+                self._is_opening = False
+                self._is_closed = False
+
+    @property
+    def state(self):
+        return self._state
+
+    @property
+    def is_opening(self):
+        return self._is_opening
+
+    @property
+    def is_closing(self):
+        return self._is_closing
+
+    @property
+    def is_closed(self):
+        return self._is_closed
+
+    @property
+    def current_position(self):
+        return self._position
+
+
+class OWNHeatingEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._type = None
+
+        self._zone = (
+            int(self._where[1:]) if self._where.startswith("#") else int(self._where)
+        )
+        if self._zone == 0 and self._where_param:
+            self._zone = int(self._where_param[0])
+        self._sensor = None
+        if self._zone > 99:
+            self._sensor = int(str(self._zone)[:1])
+            self._zone = int(str(self._zone)[1:])
+        self._actuator = None
+
+        self._mode = None
+        self._mode_name = None
+        self._set_temperature = None
+        self._local_offset = None
+        self._local_set_temperature = None
+        self._measured_temperature = None
+        self._secondary_temperature = None
+        self._measured_humidity = None
+
+        self._is_active = None
+        self._is_heating = None
+        self._is_cooling = None
+
+        self._fan_on = None
+        self._fan_speed = None
+        self._cooling_fan_on = None
+        self._cooling_fan_speed = None
+
+        _valve_active_states = ["1", "2", "6", "7", "8"]
+        _actuator_active_states = ["1", "2", "6", "7", "8", "9"]
+
+        if self._what is not None:
+            self._mode = int(self._what)
+            if self._mode in [103, 203, 303, 102, 202, 302]:
+                self._type = MESSAGE_TYPE_MODE
+                self._mode_name = CLIMATE_MODE_OFF
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s mode is set to '{self._mode_name}'"
+                )
+            elif (
+                self._mode in [0, 210, 211, 215]
+                or (self._mode >= 2101 and self._mode <= 2103)
+                or (self._mode >= 2201 and self._mode <= 2216)
+            ):
+                self._type = MESSAGE_TYPE_MODE
+                self._mode_name = CLIMATE_MODE_COOL
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s mode is set to '{self._mode_name}'"
+                )
+            elif (
+                self._mode in [1, 110, 111, 115]
+                or (self._mode >= 1101 and self._mode <= 1103)
+                or (self._mode >= 1201 and self._mode <= 1216)
+            ):
+                self._type = MESSAGE_TYPE_MODE
+                self._mode_name = CLIMATE_MODE_HEAT
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s mode is set to '{self._mode_name}'"
+                )
+            elif (
+                self._mode in [310, 311, 315]
+                or (self._mode >= 23001 and self._mode <= 23255)
+                or (self._mode >= 13001 and self._mode <= 13255)
+            ):
+                self._type = MESSAGE_TYPE_MODE
+                self._mode_name = CLIMATE_MODE_AUTO
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s mode is set to '{self._mode_name}'"
+                )
+            elif self._mode == 20:
+                self._mode_name = None
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s remote control is disabled"
+                )
+            elif self._mode == 21:
+                self._mode_name = None
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s remote control is enabled"
+                )
+            else:
+                self._mode_name = None
+                self._human_readable_log = f"Zone {self._zone}'s mode is unknown"
+
+            if (
+                self._type == MESSAGE_TYPE_MODE
+                and self._what_param
+                and self._what_param[0] is not None
+            ):
+                self._type = MESSAGE_TYPE_MODE_TARGET
+                self._set_temperature = _temperature(self._what_param[0])
+                self._human_readable_log += f" at {self._set_temperature}°C."
+            else:
+                self._human_readable_log += "."
+
+        if self._dimension == 0:  # Temperature
+            if self._sensor is None:
+                self._type = MESSAGE_TYPE_MAIN_TEMPERATURE
+                self._measured_temperature = _temperature(self._dimension_value[0])
+                self._human_readable_log = f"Zone {self._zone}'s main sensor is reporting a temperature of {self._measured_temperature}°C."  # pylint: disable=line-too-long
+            else:
+                self._type = MESSAGE_TYPE_SECONDARY_TEMPERATURE
+                self._secondary_temperature = _temperature(self._dimension_value[0])
+                self._human_readable_log = f"Zone {self._zone}'s secondary sensor {self._sensor} is reporting a temperature of {self._secondary_temperature}°C."  # pylint: disable=line-too-long
+
+        elif self._dimension == 11:  # Fan speed
+            _fan_mode = int(self._dimension_value[0])
+            if _fan_mode not in (0, 1, 2, 3, 15):
+                raise ValueError("Invalid fan-coil speed")
+            self._type = MESSAGE_TYPE_FAN_SPEED
+            self._fan_speed = _fan_mode
+            self._fan_on = _fan_mode != 15
+            self._human_readable_log = f"Zone {self._zone}'s fan speed is {_fan_mode}."
+
+        elif self._dimension == 12:  # Local set temperature (set+offset)
+            self._type = MESSAGE_TYPE_LOCAL_TARGET_TEMPERATURE
+            self._local_set_temperature = _temperature(self._dimension_value[0])
+            self._human_readable_log = f"Zone {self._zone}'s local target temperature is set to {self._local_set_temperature}°C."  # pylint: disable=line-too-long
+
+        elif self._dimension == 13:  # Local offset
+            self._type = MESSAGE_TYPE_LOCAL_OFFSET
+            if (
+                self._dimension_value[0] == "0"
+                or self._dimension_value[0] == "00"
+                or self._dimension_value[0] == "4"
+                or self._dimension_value[0] == "5"
+                or self._dimension_value[0] == "6"
+                or self._dimension_value[0] == "7"
+                or self._dimension_value[0] == "8"
+            ):
+                self._local_offset = 0
+            elif self._dimension_value[0].startswith("0"):
+                self._local_offset = int(f"{self._dimension_value[0][1:]}")
+            else:
+                self._local_offset = -int(f"{self._dimension_value[0][1:]}")
+            self._human_readable_log = (
+                f"Zone {self._zone}'s local offset is set to {self._local_offset}°C."
+            )
+
+        elif self._dimension == 14:  # Set temperature
+            self._type = MESSAGE_TYPE_TARGET_TEMPERATURE
+            self._set_temperature = _temperature(self._dimension_value[0])
+            self._human_readable_log = f"Zone {self._zone}'s target temperature is set to {self._set_temperature}°C."  # pylint: disable=line-too-long
+
+        elif self._dimension == 19:  # Valves status
+            self._type = MESSAGE_TYPE_ACTION
+            self._is_cooling = self._dimension_value[0] in _valve_active_states
+            self._is_heating = self._dimension_value[1] in _valve_active_states
+            self._is_active = self._is_cooling | self._is_heating
+            # Handle cooling valve status relative to fan speed/status
+            _cooling_value = int(self._dimension_value[0])
+            if _cooling_value == 0:
+                self._human_readable_log = f"Zone {self._zone}'s cooling valve is off"
+            elif _cooling_value == 1:
+                self._human_readable_log = f"Zone {self._zone}'s cooling valve is on"
+            elif _cooling_value == 2:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s cooling valve is opened"
+                )
+            elif _cooling_value == 3:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s cooling valve is closed"
+                )
+            elif _cooling_value == 4:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s cooling valve is stopped"
+                )
+            elif _cooling_value > 4:
+                _fan_mode = _cooling_value - 5
+                if _fan_mode > 0:
+                    self._cooling_fan_on = True
+                    self._is_active = True
+                    self._cooling_fan_speed = _fan_mode
+                    self._human_readable_log = f"Zone {self._zone}'s cooling fan is on at speed {self._cooling_fan_speed}"  # pylint: disable=line-too-long
+                else:
+                    self._cooling_fan_on = False
+                    self._is_active = False
+                    self._human_readable_log = f"Zone {self._zone}'s cooling fan is off"
+            # Handle heating valve status relative to fan speed/status
+            _heating_value = int(self._dimension_value[1])
+            if _heating_value == 0:
+                self._human_readable_log += "; heating valve is off."
+            elif _heating_value == 1:
+                self._human_readable_log += "; heating valve is on."
+            elif _heating_value == 2:
+                self._human_readable_log += "; heating valve is opened."
+            elif _heating_value == 3:
+                self._human_readable_log += "; heating valve is closed."
+            elif _heating_value == 4:
+                self._human_readable_log += "; heating valve is stopped."
+            elif _heating_value > 4:
+                _fan_mode = _heating_value - 5
+                if _fan_mode > 0:
+                    self._fan_on = True
+                    self._is_active = True
+                    self._fan_speed = _fan_mode
+                    self._human_readable_log += (
+                        f"; heating fan is on at speed {self._fan_speed}."
+                    )
+                else:
+                    self._fan_on = False
+                    self._is_active = False
+                    self._human_readable_log += "; heating fan is off."
+
+            self._is_active = self._is_cooling or self._is_heating
+
+        elif self._dimension == 20:  # Actuator status
+            self._type = MESSAGE_TYPE_ACTION
+            self._is_active = self._dimension_value[0] in _actuator_active_states
+            self._actuator = (
+                self._where_param[0] if self._where_param else 1
+            )
+            _value = int(self._dimension_value[0])
+            if _value == 0:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s actuator {self._actuator} is off."
+                )
+            elif _value == 1:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s actuator {self._actuator} is on."
+                )
+            elif _value == 2:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s actuator {self._actuator} is opened."
+                )
+            elif _value == 3:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s actuator {self._actuator} is closed."
+                )
+            elif _value == 4:
+                self._human_readable_log = (
+                    f"Zone {self._zone}'s actuator {self._actuator} is stopped."
+                )
+            elif _value > 4:
+                _fan_mode = _value - 5
+                if _fan_mode > 0:
+                    self._fan_on = True
+                    self._is_active = True
+                    if _fan_mode < 4:
+                        self._fan_speed = _fan_mode
+                        self._human_readable_log = (
+                            f"Zone {self._zone}'s fan is on at speed {self._fan_speed}."
+                        )
+                    else:
+                        self._human_readable_log = (
+                            f"Zone {self._zone}'s fan is on at 'Auto' speed."
+                        )
+                else:
+                    self._fan_on = False
+                    self._is_active = False
+                    self._human_readable_log = f"Zone {self._zone}'s fan is off."
+
+        elif self._dimension == 60:  # Humidity
+            self._type = MESSAGE_TYPE_MAIN_HUMIDITY
+            self._measured_humidity = _integer(self._dimension_value[0], 0, 100, "humidity")
+            self._human_readable_log = f"Zone {self._zone}'s main sensor is reporting a humidity of {self._measured_humidity}%."  # pylint: disable=line-too-long
+
+    @property
+    def unique_id(self) -> str:
+        """The ID of the subject of this message"""
+        if self._zone == 0:
+            return f"{self._who}-#0"
+        elif self._sensor is not None:
+            return f"{self._who}-{self._where}"
+        else:
+            return f"{self._who}-{self._zone}"
+
+    @property
+    def message_type(self):
+        return self._type
+
+    @property
+    def zone(self) -> int:
+        return self._zone
+
+    @property
+    def mode(self) -> str:
+        return self._mode_name
+
+    def is_active(self) -> bool:
+        return self._is_active
+
+    def is_heating(self) -> bool:
+        return self._is_heating
+
+    def is_cooling(self) -> bool:
+        return self._is_cooling
+
+    @property
+    def main_temperature(self) -> float:
+        return self._measured_temperature
+
+    @property
+    def main_humidity(self) -> float:
+        return self._measured_humidity
+
+    @property
+    def secondary_temperature(self):
+        return [self._sensor, self._secondary_temperature]
+
+    @property
+    def set_temperature(self) -> float:
+        return self._set_temperature
+
+    @property
+    def local_offset(self) -> int:
+        return self._local_offset
+
+    @property
+    def local_set_temperature(self) -> float:
+        return self._local_set_temperature
+
+    @property
+    def fan_speed(self) -> Optional[int]:
+        """WHO 4 dimension 11: 0=auto, 1–3=speed, 15=off."""
+        return self._fan_speed
+
+
+class OWNAlarmEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._state_code = int(self._what)
+        self._state = None
+        self._system = False
+        self._zone = None
+        self._sensor = None
+
+        if self._where == "*":
+            self._system = True
+            self._human_readable_log = "System is reporting: "
+        elif self._where.startswith("#"):
+            self._zone = self._where[1:]
+            if self._zone == "12":
+                self._zone = "c"
+            elif self._zone == "15":
+                self._zone = "f"
+            self._human_readable_log = f"Zone {self._zone} is reporting: "
+        elif len(self._where) > 1:
+            self._zone = int(self._where[0])
+            self._sensor = int(self._where[1:])
+            if self._zone == 0:
+                self._human_readable_log = (
+                    f"Device {self._sensor} in input zone is reporting: "
+                )
+            else:
+                self._human_readable_log = (
+                    f"Sensor {self._sensor} in zone {self._zone} is reporting: "
+                )
+        else:
+            self._system = True
+            self._human_readable_log = "Control panel is reporting: "
+
+        if self._state_code == 0:
+            self._state = "maintenance"
+        elif self._state_code == 1:
+            self._state = "activation"
+        elif self._state_code == 2:
+            self._state = "deactivation"
+        elif self._state_code == 3:
+            self._state = "delay end"
+        elif self._state_code == 4:
+            self._state = "system battery fault"
+        elif self._state_code == 5:
+            self._state = "battery ok"
+        elif self._state_code == 6:
+            self._state = "no network"
+        elif self._state_code == 7:
+            self._state = "network present"
+        elif self._state_code == 8:
+            self._state = "engage"
+        elif self._state_code == 9:
+            self._state = "disengage"
+        elif self._state_code == 10:
+            self._state = "battery unloads"
+        elif self._state_code == 11:
+            self._state = "active zone"
+        elif self._state_code == 12:
+            self._state = "technical alarm"
+        elif self._state_code == 13:
+            self._state = "reset technical alarm"
+        elif self._state_code == 14:
+            self._state = "no reception"
+        elif self._state_code == 15:
+            self._state = "intrusion alarm"
+        elif self._state_code == 16:
+            self._state = "tampering"
+        elif self._state_code == 17:
+            self._state = "anti-panic alarm"
+        elif self._state_code == 18:
+            self._state = "non-active zone"
+        elif self._state_code == 26:
+            self._state = "start programming"
+        elif self._state_code == 27:
+            self._state = "stop programming"
+        elif self._state_code == 31:
+            self._state = "silent alarm"
+
+        self._human_readable_log = f"{self._human_readable_log}'{self._state}'."
+
+    @property
+    def general(self):
+        return self._system
+
+    @property
+    def zone(self):
+        return self._zone
+
+    @property
+    def sensor(self):
+        return self._sensor
+
+    @property
+    def is_active(self):
+        return self._state_code == 1 or self._state_code == 11
+
+    @property
+    def is_engaged(self):
+        return self._state_code == 8
+
+    @property
+    def is_alarm(self):
+        return (
+            self._state_code == 12
+            or self._state_code == 15
+            or self._state_code == 16
+            or self._state_code == 17
+            or self._state_code == 31
+        )
+
+
+class OWNAuxEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._channel = self._where
+
+        self._state = self._what
+        if self._state == 0:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'OFF'."
+            )
+        elif self._state == 1:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'ON'."
+            )
+        elif self._state == 2:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'TOGGLE'."
+            )
+        elif self._state == 3:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'STOP'."
+            )
+        elif self._state == 4:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'UP'."
+            )
+        elif self._state == 5:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'DOWN'."
+            )
+        elif self._state == 6:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'ENABLED'."
+            )
+        elif self._state == 7:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'DISABLED'."
+            )
+        elif self._state == 8:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'RESET_GEN'."
+            )
+        elif self._state == 9:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'RESET_BI'."
+            )
+        elif self._state == 10:
+            self._human_readable_log = (
+                f"Auxilliary channel {self._channel} is set to 'RESET_TRI'."
+            )
+
+    @property
+    def channel(self):
+        return self._channel
+
+    @property
+    def state_code(self):
+        return self._state
+
+    @property
+    def is_on(self):
+        return self._state == 1
+
+
+class OWNGatewayEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._year = None
+        self._month = None
+        self._day = None
+        self._hour = None
+        self._minute = None
+        self._second = None
+        self._timezone = None
+
+        self._time = None
+        self._date = None
+        self._datetime = None
+
+        self._ip_address = None
+        self._netmask = None
+        self._mac_address = None
+
+        self._device_type = None
+        self._firmware_version = None
+
+        self._uptime = None
+
+        self._kernel_version = None
+        self._distribution_version = None
+
+        if self._dimension == 0:
+            self._hour = self._dimension_value[0]
+            self._minute = self._dimension_value[1]
+            self._second = self._dimension_value[2]
+            # Timezone is sometimes missing from messages, assuming UTC
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
+                self._timezone = (
+                    f"+{self._dimension_value[3][1:]}:00"
+                    if self._dimension_value[3][0] == "0"
+                    else f"-{self._dimension_value[3][1:]}:00"
+                )
+            else:
+                self._timezone = ""
+            self._human_readable_log = f"Gateway's internal time is: {self._hour}:{self._minute}:{self._second} UTC {self._timezone}."  # pylint: disable=line-too-long
+
+        elif self._dimension == 1:
+            self._year = self._dimension_value[3]
+            self._month = self._dimension_value[2]
+            self._day = self._dimension_value[1]
+            self._date = datetime.date(
+                year=int(self._year), month=int(self._month), day=int(self._day)
+            )
+            self._human_readable_log = (
+                f"Gateway's internal date is: {self._year}-{self._month}-{self._day}."
+            )
+
+        elif self._dimension == 10:
+            self._ip_address = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}.{self._dimension_value[3]}"  # pylint: disable=line-too-long
+            self._human_readable_log = f"Gateway's IP address is: {self._ip_address}."
+
+        elif self._dimension == 11:
+            self._netmask = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}.{self._dimension_value[3]}"  # pylint: disable=line-too-long
+            self._human_readable_log = f"Gateway's netmask is: {self._netmask}."
+
+        elif self._dimension == 12:
+            self._mac_address = f"{int(self._dimension_value[0]):02x}:{int(self._dimension_value[1]):02x}:{int(self._dimension_value[2]):02x}:{int(self._dimension_value[3]):02x}:{int(self._dimension_value[4]):02x}:{int(self._dimension_value[5]):02x}"  # pylint: disable=line-too-long
+            self._human_readable_log = f"Gateway's MAC address is: {self._mac_address}."
+
+        elif self._dimension == 15:
+            if self._dimension_value[0] == "2":
+                self._device_type = "MHServer"
+            elif self._dimension_value[0] == "4":
+                self._device_type = "MH200"
+            elif self._dimension_value[0] == "6":
+                self._device_type = "F452"
+            elif self._dimension_value[0] == "7":
+                self._device_type = "F452V"
+            elif self._dimension_value[0] == "11":
+                self._device_type = "MHServer2"
+            elif self._dimension_value[0] == "13":
+                self._device_type = "H4684"
+            elif self._dimension_value[0] == "200":
+                self._device_type = "F454"
+            else:
+                self._device_type = f"Unknown ({self._dimension_value[0]})"
+            self._human_readable_log = f"Gateway device type is: {self._device_type}."
+
+        elif self._dimension == 16:
+            self._firmware_version = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}"  # pylint: disable=line-too-long
+            self._human_readable_log = (
+                f"Gateway's firmware version is: {self._firmware_version}."
+            )
+
+        elif self._dimension == 19:
+            self._uptime = datetime.timedelta(
+                days=int(self._dimension_value[0]),
+                hours=int(self._dimension_value[1]),
+                minutes=int(self._dimension_value[2]),
+                seconds=int(self._dimension_value[3]),
+            )
+            self._human_readable_log = f"Gateway's uptime is: {self._uptime}."
+
+        elif self._dimension == 22:
+            self._hour = self._dimension_value[0]
+            self._minute = self._dimension_value[1]
+            self._second = self._dimension_value[2]
+            # Timezone is sometimes missing from messages, assuming UTC
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
+                self._timezone = (
+                    f"+{self._dimension_value[3][1:]}:00"
+                    if self._dimension_value[3][0] == "0"
+                    else f"-{self._dimension_value[3][1:]}:00"
+                )
+            else:
+                self._timezone = ""
+            self._day = self._dimension_value[5]
+            self._month = self._dimension_value[6]
+            self._year = self._dimension_value[7]
+            self._datetime = datetime.datetime.fromisoformat(
+                f"{self._year}-{self._month}-{self._day}*{self._hour}:{self._minute}:{self._second}{self._timezone}"  # pylint: disable=line-too-long
+            )
+            self._human_readable_log = (
+                f"Gateway's internal datetime is: {self._datetime}."
+            )
+
+        elif self._dimension == 23:
+            self._kernel_version = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}"  # pylint: disable=line-too-long
+            self._human_readable_log = (
+                f"Gateway's kernel version is: {self._kernel_version}."
+            )
+
+        elif self._dimension == 24:
+            self._distribution_version = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}"  # pylint: disable=line-too-long
+            self._human_readable_log = (
+                f"Gateway's distribution version is: {self._distribution_version}."
+            )
+
+
+class OWNCENEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        try:
+            self._state = self._what_param[0]
+        except IndexError:
+            self._state = None
+        self.push_button = self._what
+        self.object = self._where
+
+        if self._state is None:
+            self._human_readable_log = f"Button {self.push_button} of CEN object {self.object}{self._interface_log_text} has been pressed."  # pylint: disable=line-too-long
+        elif int(self._state) == 3:
+            self._human_readable_log = f"Button {self.push_button} of CEN object {self.object}{self._interface_log_text} is being held pressed."  # pylint: disable=line-too-long
+        elif int(self._state) == 1:
+            self._human_readable_log = f"Button {self.push_button} of CEN object {self.object}{self._interface_log_text} has been released after a short press."  # pylint: disable=line-too-long
+        elif int(self._state) == 2:
+            self._human_readable_log = f"Button {self.push_button} of CEN object {self.object}{self._interface_log_text} has been released after a long press."  # pylint: disable=line-too-long
+
+    @property
+    def is_pressed(self):
+        return self._state is None
+
+    @property
+    def is_held(self):
+        return self._state == "3"
+
+    @property
+    def is_released_after_short_press(self):
+        return self._state == "1"
+
+    @property
+    def is_released_after_long_press(self):
+        return self._state == "2"
+
+
+class OWNSceneEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._scene = self._where
+        self._state = self._what
+
+        if self._state == 1:
+            _status = "started"
+        elif self._state == 2:
+            _status = "stoped"
+        elif self._state == 3:
+            _status = "enabled"
+        elif self._state == 4:
+            _status = "disabled"
+        else:
+            _status = f"unknonwn ({self._state})"
+
+        self._human_readable_log = f"Scene {self._scene} is {_status}."
+
+    @property
+    def scenario(self):
+        return self._scene
+
+    @property
+    def state(self):
+        return self._state
+
+    @property
+    def is_on(self):
+        if self._state == 1:
+            return True
+        elif self._state == 2:
+            return False
+        else:
+            return None
+
+    @property
+    def is_enabled(self):
+        if self._state == 3:
+            return True
+        elif self._state == 4:
+            return False
+        else:
+            return None
+
+
+class OWNEnergyEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        if not self._where.startswith(("5", "7")):
+            raise ValueError("Unsupported energy address")
+
+        self._type = None
+        self._sensor = self._where[1:]
+        self._active_power = 0
+        self._total_consumption = 0
+        self._hourly_consumption = dict()
+        self._daily_consumption = dict()
+        self._current_day_partial_consumption = 0
+        self._monthly_consumption = dict()
+        self._current_month_partial_consumption = 0
+
+        if self._dimension is not None:
+            if self._dimension == 113:
+                self._type = MESSAGE_TYPE_ACTIVE_POWER
+                self._active_power = int(self._dimension_value[0])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting an active power draw of {self._active_power} W."  # pylint: disable=line-too-long
+            elif self._dimension == 511:
+                _now = datetime.date.today()
+                _message_date = _past_date(int(self._dimension_param[0]), int(self._dimension_param[1]), _now)
+                _integer(self._dimension_value[0], 1, 25, "history hour")
+                if int(self._dimension_value[0]) != 25:
+                    self._type = MESSAGE_TYPE_HOURLY_CONSUMPTION
+                    self._hourly_consumption["date"] = _message_date
+                    self._hourly_consumption["hour"] = int(self._dimension_value[0]) - 1
+                    self._hourly_consumption["value"] = int(self._dimension_value[1])
+                    self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._hourly_consumption['value']} Wh for {self._hourly_consumption['date']} at {self._hourly_consumption['hour']}."  # pylint: disable=line-too-long
+                else:
+                    self._type = MESSAGE_TYPE_DAILY_CONSUMPTION
+                    self._daily_consumption["date"] = _message_date
+                    self._daily_consumption["value"] = int(self._dimension_value[1])
+                    self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._daily_consumption['value']} Wh for {self._daily_consumption['date']}."  # pylint: disable=line-too-long
+            elif self._dimension == 513 or self._dimension == 514:
+                _now = datetime.date.today()
+                # WHO 18 defines 513 as this calendar year and 514 as last year.
+                _message_date = datetime.date(
+                    _now.year - (self._dimension == 514),
+                    int(self._dimension_param[0]),
+                    int(self._dimension_value[0]),
+                )
+                self._type = MESSAGE_TYPE_DAILY_CONSUMPTION
+                self._daily_consumption["date"] = _message_date
+                self._daily_consumption["value"] = int(self._dimension_value[1])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._daily_consumption['value']} Wh for {self._daily_consumption['date']}."  # pylint: disable=line-too-long
+            elif self._dimension == 51:
+                self._type = MESSAGE_TYPE_ENERGY_TOTALIZER
+                self._total_consumption = int(self._dimension_value[0])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting a total power consumption of {self._total_consumption} Wh."  # pylint: disable=line-too-long
+            elif self._dimension == 54:
+                self._type = MESSAGE_TYPE_CURRENT_DAY_CONSUMPTION
+                self._current_day_partial_consumption = int(self._dimension_value[0])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._current_day_partial_consumption} Wh up to now today."  # pylint: disable=line-too-long
+            elif self._dimension == 52:
+                self._type = MESSAGE_TYPE_MONTHLY_CONSUMPTION
+                _message_date = datetime.date(
+                    2000 + int(self._dimension_param[0]), int(self._dimension_param[1]), 1
+                )
+                self._monthly_consumption["date"] = _message_date
+                self._monthly_consumption["value"] = int(self._dimension_value[0])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._monthly_consumption['value']} Wh for {self._monthly_consumption['date'].strftime('%B %Y')}."  # pylint: disable=line-too-long
+            elif self._dimension == 53:
+                self._type = MESSAGE_TYPE_CURRENT_MONTH_CONSUMPTION
+                self._current_month_partial_consumption = int(self._dimension_value[0])
+                self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._current_month_partial_consumption} Wh up to now this month."  # pylint: disable=line-too-long
+
+    @property
+    def message_type(self):
+        return self._type
+
+    @property
+    def active_power(self):
+        return self._active_power
+
+    @property
+    def total_consumption(self):
+        return self._total_consumption
+
+    @property
+    def hourly_consumption(self):
+        return self._hourly_consumption
+
+    @property
+    def daily_consumption(self):
+        return self._daily_consumption
+
+    @property
+    def current_day_partial_consumption(self):
+        return self._current_day_partial_consumption
+
+    @property
+    def monthly_consumption(self):
+        return self._monthly_consumption
+
+    @property
+    def current_month_partial_consumption(self):
+        return self._current_month_partial_consumption
+
+    @property
+    def human_readable_log(self):
+        return self._human_readable_log
+
+
+class OWNDryContactEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        if self._what not in (30, 31):
+            raise ValueError("Invalid dry contact status")
+        self._state = 1 if self._what == 31 else 0
+        self._detection = int(self._what_param[0])
+        self._sensor = self._where[1:]
+
+        if self._detection == 1:
+            self._human_readable_log = (
+                f"Sensor {self._sensor} detected {'ON' if self._state == 1 else 'OFF'}."
+            )
+        else:
+            self._human_readable_log = (
+                f"Sensor {self._sensor} reported {'ON' if self._state == 1 else 'OFF'}."
+            )
+
+    @property
+    def is_on(self):
+        return self._state == 1
+
+    @property
+    def is_detection(self):
+        return self._detection == 1
+
+    @property
+    def human_readable_log(self):
+        return self._human_readable_log
+
+
+class OWNCENPlusEvent(OWNEvent):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._state = self._what
+        self.push_button = int(self._what_param[0])
+        self.object = self._where[1:]
+
+        if self._state == 21:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been pressed"  # pylint: disable=line-too-long
+        elif self._state == 22:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} is being held pressed"  # pylint: disable=line-too-long
+        elif self._state == 23:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} is still being held pressed"  # pylint: disable=line-too-long
+        elif self._state == 24:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been released"  # pylint: disable=line-too-long
+        elif self._state == 25:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been slowly rotated clockwise"  # pylint: disable=line-too-long
+        elif self._state == 26:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been quickly rotated clockwise"  # pylint: disable=line-too-long
+        elif self._state == 27:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been slowly rotated counter-clockwise"  # pylint: disable=line-too-long
+        elif self._state == 28:
+            self._human_readable_log = f"Button {self.push_button} of CEN+ object {self.object} has been quickly rotated counter-clockwise"  # pylint: disable=line-too-long
+
+    @property
+    def is_short_pressed(self):
+        return self._state == 21
+
+    @property
+    def is_held(self):
+        return self._state == 22
+
+    @property
+    def is_still_held(self):
+        return self._state == 23
+
+    @property
+    def is_released(self):
+        return self._state == 24
+
+    @property
+    def is_slowly_turned_cw(self):
+        return self._state == 25
+
+    @property
+    def is_quickly_turned_cw(self):
+        return self._state == 26
+
+    @property
+    def is_slowly_turned_ccw(self):
+        return self._state == 27
+
+    @property
+    def is_quickly_turned_ccw(self):
+        return self._state == 28
+
+    @property
+    def human_readable_log(self):
+        return self._human_readable_log
+
+
+class OWNCommand(OWNMessage):
+    """
+    This class is a subclass of messages.
+    All messages sent during a command session are commands.
+    Dividing this in a subclass provides better clarity
+    """
+
+    def __init__(self, data):
+        super().__init__(data)
+        if self._family in ("EVENT", "COMMAND_TRANSLATION"):
+            self._family = "COMMAND"
+
+    @classmethod
+    def parse(cls, data) -> Optional[OWNCommand]:
+        # This entry point is also used directly by the raw-message HA service.
+        try:
+            if not OWNMessage(data).is_valid:
+                return None
+            return cls._parse_command(data)
+        except (ValueError, TypeError, IndexError, AttributeError, OverflowError):
+            return None
+
+    @classmethod
+    def _parse_command(cls, data) -> Optional[OWNCommand]:
+        _match = re.match(r"^\*#?(?P<who>\d+)\*.+##$", data)
+
+        if _match:
+            _who = int(_match.group("who"))
+
+            if _who == 0:
+                return cls(data)
+            elif _who == 1:
+                return OWNLightingCommand(data)
+            elif _who == 2:
+                return OWNAutomationCommand(data)
+            elif _who == 3:  # Charges / Loads ?
+                return cls(data)
+            elif _who == 4:
+                return OWNHeatingCommand(data)
+            elif _who == 5:
+                return cls(data)
+            elif _who == 6:  # VDES
+                return cls(data)
+            elif _who == 7:
+                return cls(data)
+            elif _who == 9:
+                return cls(data)
+            elif _who == 13:
+                return OWNGatewayCommand(data)
+            elif _who == 14:
+                return cls(data)
+            elif _who == 15:
+                return cls(data)
+            elif _who == 16:
+                return cls(data)
+            elif _who == 17:
+                return cls(data)
+            elif _who == 18:
+                return OWNEnergyCommand(data)
+            elif _who == 22:
+                return cls(data)
+            elif _who == 24:
+                return cls(data)
+            elif _who == 25:
+                _where = OWNMessage(data).where
+                if _where.startswith("2"):
+                    return cls(data)
+                elif _where.startswith("3"):
+                    return OWNDryContactCommand(data)
+            elif _who > 1000:
+                return cls(data)
+
+        return None
+
+
+class OWNLightingCommand(OWNCommand):
+    @classmethod
+    def status(cls, where):
+        message = cls(f"*#1*{where}##")
+        message._human_readable_log = f"Requesting light or switch {message._where}{message._interface_log_text} status."
+        return message
+
+    @classmethod
+    def get_brightness(cls, where):
+        message = cls(f"*#1*{where}*1##")
+        message._human_readable_log = f"Requesting light {message._where}{message._interface_log_text} brightness."
+        return message
+
+    @classmethod
+    def get_pir_sensitivity(cls, where):
+        message = cls(f"*#1*{where}*5##")
+        message._human_readable_log = f"Requesting light/motion sensor {message._where}{message._interface_log_text} PIR sensitivity."
+        return message
+
+    @classmethod
+    def get_illuminance(cls, where):
+        message = cls(f"*#1*{where}*6##")
+        message._human_readable_log = f"Requesting light/motion sensor {message._where}{message._interface_log_text} illuminance."
+        return message
+
+    @classmethod
+    def get_motion_timeout(cls, where):
+        message = cls(f"*#1*{where}*7##")
+        message._human_readable_log = f"Requesting light/motion sensor {message._where}{message._interface_log_text} motion timeout."
+        return message
+
+    @classmethod
+    def flash(cls, where, _freqency=0.5):
+        if _freqency is not None and _freqency >= 0.5 and _freqency <= 5:
+            _freqency = round(_freqency * 2) / 2
+        else:
+            _freqency = 0.5
+        _what = int((_freqency / 0.5) + 19)
+        message = cls(f"*1*{_what}*{where}##")
+        message._human_readable_log = f"Flashing light {message._where}{message._interface_log_text} every {_freqency}s."
+        return message
+
+    @classmethod
+    def switch_on(cls, where, _transition=None):
+        if _transition is not None:
+            _transition = _integer(_transition, 0, 255, "transition")
+            message = cls(f"*1*1#{_transition}*{where}##")
+            message._human_readable_log = f"Switching ON light {message._where}{message._interface_log_text} with transition speed {_transition}."
+        else:
+            message = cls(f"*1*1*{where}##")
+            message._human_readable_log = f"Switching ON light or switch {message._where}{message._interface_log_text}."
+        return message
+
+    @classmethod
+    def switch_off(cls, where, _transition=None):
+        if _transition is not None:
+            _transition = _integer(_transition, 0, 255, "transition")
+            message = cls(f"*1*0#{_transition}*{where}##")
+            message._human_readable_log = f"Switching OFF light {message._where}{message._interface_log_text} with transition speed {_transition}."
+        else:
+            message = cls(f"*1*0*{where}##")
+            message._human_readable_log = f"Switching OFF light or switch {message._where}{message._interface_log_text}."
+        return message
+
+    @classmethod
+    def set_brightness(cls, where, _level=30, _transition=0):
+        command_level = _integer(_level, 0, 100, "brightness") + 100
+        transition_speed = _integer(_transition, 0, 255, "transition")
+        message = cls(f"*#1*{where}*#1*{command_level}*{transition_speed}##")
+        message._human_readable_log = (
+            f"Setting light {message._where}{message._interface_log_text} brightness to {_level}% with transition speed {transition_speed}."  # pylint: disable=line-too-long
+            if transition_speed > 0
+            else f"Setting light {message._where}{message._interface_log_text} brightness to {_level}%."
+        )
+        return message
+
+
+class OWNAutomationCommand(OWNCommand):
+    @classmethod
+    def status(cls, where):
+        message = cls(f"*#2*{where}##")
+        message._human_readable_log = (
+            f"Requesting shutter {message._where}{message._interface_log_text} status."
+        )
+        return message
+
+    @classmethod
+    def raise_shutter(cls, where):
+        message = cls(f"*2*1*{where}##")
+        message._human_readable_log = (
+            f"Raising shutter {message._where}{message._interface_log_text}."
+        )
+        return message
+
+    @classmethod
+    def lower_shutter(cls, where):
+        message = cls(f"*2*2*{where}##")
+        message._human_readable_log = (
+            f"Lowering shutter {message._where}{message._interface_log_text}."
+        )
+        return message
+
+    @classmethod
+    def stop_shutter(cls, where):
+        message = cls(f"*2*0*{where}##")
+        message._human_readable_log = (
+            f"Stoping shutter {message._where}{message._interface_log_text}."
+        )
+        return message
+
+    @classmethod
+    def set_shutter_level(cls, where, level=30):
+        level = _integer(level, 0, 100, "shutter position")
+        message = cls(f"*#2*{where}*#11#001*{level}##")
+        message._human_readable_log = f"Setting shutter {message._where}{message._interface_log_text} position to {level}%."
+        return message
+
+
+class OWNHeatingCommand(OWNCommand):
+    @staticmethod
+    def _fan_zone(where):
+        """Fan-coil dimensions address the zone probe, not the central unit."""
+        match = re.fullmatch(r"(?:#0#|#)?(\d{1,2})", str(where))
+        if match is None or not 1 <= int(match.group(1)) <= 99:
+            raise ValueError("Fan-coil control requires a zone between 1 and 99")
+        return str(int(match.group(1)))
+
+    @classmethod
+    def get_fan_speed(cls, where):
+        return cls(f"*#4*{cls._fan_zone(where)}*11##")
+
+    @classmethod
+    def set_fan_speed(cls, where, speed):
+        if type(speed) is not int or speed not in (0, 1, 2, 3, 15):
+            raise ValueError("Fan speed must be 0, 1, 2, 3 or 15")
+        return cls(f"*#4*{cls._fan_zone(where)}*#11*{speed}##")
+
+    @classmethod
+    def status(cls, where):
+        message = cls(f"*#4*{where}##")
+        message._human_readable_log = f"Requesting climate status update for {message._where}{message._interface_log_text}."
+        return message
+
+    @classmethod
+    def get_temperature(cls, where):
+        message = cls(f"*#4*{where}*0##")
+        message._human_readable_log = f"Requesting climate status update for {message._where}{message._interface_log_text}."
+        return message
+
+    @classmethod
+    def set_mode(cls, where, mode: str, standalone=False):
+        where = str(where)
+        central_local = re.compile(r"^#0#\d+$")
+        if central_local.match(str(where)):
+            zone = where
+            zone_name = f"zone {int(where.split('#')[-1])}"
+        else:
+            zone = int(where.split("#")[-1]) if where.startswith("#") else int(where)
+            zone_name = f"zone {zone}" if zone > 0 else "general"
+
+            if standalone:
+                zone = f"#{zone}" if zone == 0 else str(zone)
+            else:
+                zone = f"#{zone}"
+
+        mode_name = mode
+        if mode == CLIMATE_MODE_OFF:
+            mode = 303
+        elif mode == CLIMATE_MODE_AUTO:
+            mode = 311
+        else:
+            return None
+
+        message = cls(f"*4*{mode}*{zone}##")
+        message._human_readable_log = f"Setting {zone_name} mode to '{mode_name}'."
+        return message
+
+    @classmethod
+    def turn_off(cls, where, standalone=False):
+        return cls.set_mode(where=where, mode=CLIMATE_MODE_OFF, standalone=standalone)
+
+    @classmethod
+    def set_temperature(cls, where, temperature: float, mode: str, standalone=False):
+        where = str(where)
+        if mode not in (CLIMATE_MODE_HEAT, CLIMATE_MODE_COOL, CLIMATE_MODE_AUTO):
+            raise ValueError("Invalid temperature mode")
+        central_local = re.compile(r"^#0#\d+$")
+        if central_local.match(str(where)):
+            zone = where
+            zone_name = f"zone {int(where.split('#')[-1])}"
+        else:
+            zone = int(where.split("#")[-1]) if where.startswith("#") else int(where)
+            zone_name = f"zone {zone}" if zone > 0 else "general"
+
+            if standalone:
+                zone = f"#{zone}" if zone == 0 else str(zone)
+            else:
+                zone = f"#{zone}"
+
+        temperature = round(temperature * 2) / 2
+        if temperature < 5.0:
+            temperature = 5.0
+        elif temperature > 40.0:
+            temperature = 40.0
+        temperature_print = f"{temperature}"
+        temperature = int(temperature * 10)
+
+        mode_name = mode
+        if mode == CLIMATE_MODE_HEAT:
+            mode = 1
+        elif mode == CLIMATE_MODE_COOL:
+            mode = 2
+        elif mode == CLIMATE_MODE_AUTO:
+            mode = 3
+
+        message = cls(f"*#4*{zone}*#14*{temperature:04d}*{mode}##")
+        message._human_readable_log = (
+            f"Setting {zone_name} to {temperature_print}°C in mode '{mode_name}'."
+        )
+        return message
+
+
+class OWNAVCommand(OWNCommand):
+    @classmethod
+    def receive_video(cls, where):
+        where = str(_integer(where, 0, 4999, "camera address"))
+        camera_id = where
+        if int(where) < 100:
+            where = f"40{int(camera_id):02d}"
+        elif int(where) >= 4000 and int(where) < 5000:
+            camera_id = where[2:]
+        else:
+            return None
+
+        message = cls(f"*7*0*{where}*##")
+        message._human_readable_log = f"Opening video stream for camera {camera_id}."
+        return message
+
+    @classmethod
+    def close_video(cls):
+        message = cls("*7*9**##")
+        message._human_readable_log = "Closing video stream."
+        return message
+
+
+class OWNGatewayCommand(OWNCommand):
+    def __init__(self, data):
+        super().__init__(data)
+
+        self._year = None
+        self._month = None
+        self._day = None
+        self._hour = None
+        self._minute = None
+        self._second = None
+        self._timezone = None
+
+        self._time = None
+        self._date = None
+        self._datetime = None
+
+        if self._dimension_value is None:
+            return
+
+        if self._dimension == 0:
+            self._hour = self._dimension_value[0]
+            self._minute = self._dimension_value[1]
+            self._second = self._dimension_value[2]
+            # Timezone is sometimes missing from messages, assuming UTC
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
+                self._timezone = (
+                    f"+{self._dimension_value[3][1:]}:00"
+                    if self._dimension_value[3][0] == "0"
+                    else f"-{self._dimension_value[3][1:]}:00"
+                )
+            else:
+                self._timezone = ""
+            self._time = datetime.time.fromisoformat(
+                f"{self._hour}:{self._minute}:{self._second}{self._timezone}"
+            )
+            self._human_readable_log = (
+                f"Gateway broadcasting internal time: {self._time}."
+            )
+
+        elif self._dimension == 1:
+            self._year = self._dimension_value[3]
+            self._month = self._dimension_value[2]
+            self._day = self._dimension_value[1]
+            self._date = datetime.date(
+                year=int(self._year), month=int(self._month), day=int(self._day)
+            )
+            self._human_readable_log = (
+                f"Gateway broadcasting internal date: {self._date}."
+            )
+
+        elif self._dimension == 22:
+            self._hour = self._dimension_value[0]
+            self._minute = self._dimension_value[1]
+            self._second = self._dimension_value[2]
+            # Timezone is sometimes missing from messages, assuming UTC
+            if len(self._dimension_value) > 3 and self._dimension_value[3] != "":
+                self._timezone = (
+                    f"+{self._dimension_value[3][1:]}:00"
+                    if self._dimension_value[3][0] == "0"
+                    else f"-{self._dimension_value[3][1:]}:00"
+                )
+            else:
+                self._timezone = ""
+            self._day = self._dimension_value[5]
+            self._month = self._dimension_value[6]
+            self._year = self._dimension_value[7]
+            self._datetime = datetime.datetime.fromisoformat(
+                f"{self._year}-{self._month}-{self._day}*{self._hour}:{self._minute}:{self._second}{self._timezone}"  # pylint: disable=line-too-long
+            )
+            self._human_readable_log = (
+                f"Gateway broadcasting internal datetime: {self._datetime}."
+            )
+
+    @classmethod
+    def set_datetime_to_now(cls, time_zone: str):
+        timezone = pytz.timezone(time_zone)
+        now = datetime.datetime.now(timezone)
+        timezone_offset = _timezone_offset(now)
+        message = cls(
+            f"*#13**#22*{now.strftime('%H*%M*%S')}*{timezone_offset}*0{now.strftime('%w*%d*%m*%Y##')}"  # pylint: disable=line-too-long
+        )
+        message._human_readable_log = f"Setting gateway time to: {message._datetime}."
+        return message
+
+    @classmethod
+    def set_date_to_today(cls, time_zone: str):
+        timezone = pytz.timezone(time_zone)
+        now = datetime.datetime.now(timezone)
+        message = cls(f"*#13**#1*0{now.strftime('%w*%d*%m*%Y##')}")
+        message._human_readable_log = f"Setting gateway date to: {message._date}."
+        return message
+
+    @classmethod
+    def set_time_to_now(cls, time_zone: str):
+        timezone = pytz.timezone(time_zone)
+        now = datetime.datetime.now(timezone)
+        timezone_offset = _timezone_offset(now)
+        message = cls(f"*#13**#0*{now.strftime('%H*%M*%S')}*{timezone_offset}*##")
+        message._human_readable_log = f"Setting gateway time to: {message._time}."
+        return message
+
+
+class OWNEnergyCommand(OWNCommand):
+    @classmethod
+    def start_sending_instant_power(cls, where, duration: int = 65):
+        where = _energy_where(where)
+        duration = _integer(duration, 1, 255, "duration")
+        message = cls(f"*#18*{where}*#1200#1*{duration}##")
+        message._human_readable_log = f"Requesting instant power draw update from sensor {where} for {duration} minutes."  # pylint: disable=line-too-long
+        return message
+
+    @classmethod
+    def get_hourly_consumption(cls, where, date: datetime.date):
+        where = _energy_where(where)
+        today = datetime.date.today()
+        one_year_ago = today - relativedelta(years=1)
+        if date < one_year_ago or date > today:
+            return None
+        message = cls(f"*#18*{where}*511#{date.month}#{date.day}##")
+        message._human_readable_log = (
+            f"Requesting hourly power consumption from sensor {where} for {date}."
+        )
+        return message
+
+    @classmethod
+    def get_partial_daily_consumption(cls, where):
+        where = _energy_where(where)
+        message = cls(f"*#18*{where}*54##")
+        message._human_readable_log = (
+            f"Requesting today's partial power consumption from sensor {where}."
+        )
+        return message
+
+    @classmethod
+    def get_daily_consumption(cls, where, year, month):
+        where = _energy_where(where)
+        year = _integer(year, 2000, 2099, "year")
+        month = _integer(month, 1, 12, "month")
+        today = datetime.date.today()
+        target = datetime.date(year=year, month=month, day=1)
+        if target > today:
+            return None
+        elif year == today.year:
+            message = cls(f"*18*59#{month}*{where}##")
+        elif year == today.year - 1:
+            message = cls(f"*18*510#{month}*{where}##")
+        else:
+            return None
+        message._human_readable_log = f"Requesting daily power consumption for {year}-{month} from sensor {where}."  # pylint: disable=line-too-long
+        return message
+
+    @classmethod
+    def get_partial_monthly_consumption(cls, where):
+        where = _energy_where(where)
+        message = cls(f"*#18*{where}*53##")
+        message._human_readable_log = (
+            f"Requesting this month's partial power consumption from sensor {where}."
+        )
+        return message
+
+    @classmethod
+    def get_monthly_consumption(cls, where, year, month):
+        year = _integer(year, 2000, 2099, "year")
+        month = _integer(month, 1, 12, "month")
+        where = _energy_where(where)
+        message = cls(f"*#18*{where}*52#{str(year)[2:]}#{month}##")
+        message._human_readable_log = f"Requesting monthly power consumption for {year}-{month} from sensor {where}."  # pylint: disable=line-too-long
+        return message
+
+    @classmethod
+    def get_total_consumption(cls, where):
+        where = _energy_where(where)
+        message = cls(f"*#18*{where}*51##")
+        message._human_readable_log = (
+            f"Requesting total power consumption from sensor {where}."
+        )
+        return message
+
+
+class OWNDryContactCommand(OWNCommand):
+    @classmethod
+    def status(cls, where):
+        message = cls(f"*#25*{where}##")
+        message._human_readable_log = f"Requesting dry contact {where} status."
+        return message
+
+
+class OWNSignaling(OWNMessage):
+    """
+    This class is a subclass of messages.
+    It is dedicated to signaling messages such as ACK or Authentication negotiation
+    """
+
+    def __init__(self, data):
+        super().__init__(data)
+        self._raw = data
+        self._family = "UNKNOWN"
+        self._type = "UNKNOWN"
+        self._human_readable_log = data
+
+        if self._ACK.match(self._raw):
+            self._match = self._ACK.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = "ACK"
+            self._human_readable_log = "ACK."
+        elif self._NACK.match(self._raw):
+            self._match = self._NACK.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = "NACK"
+            self._human_readable_log = "NACK."
+        elif self._NONCE.match(self._raw):
+            self._match = self._NONCE.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = "NONCE"
+            self._human_readable_log = (
+                f"Nonce challenge received: {self._match.group(1)}."
+            )
+        elif self._SHA.match(self._raw) and self._SHA.match(self._raw).group(1) in ("1", "2"):
+            self._match = self._SHA.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = f"SHA{'-1' if self._match.group(1) == '1' else '-256'}"
+            self._human_readable_log = f"SHA{'-1' if self._match.group(1) == '1' else '-256'} challenge received."  # pylint: disable=line-too-long
+        elif self._COMMAND_SESSION.match(self._raw):
+            self._match = self._COMMAND_SESSION.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = "COMMAND_SESSION"
+            self._human_readable_log = "Command session requested."
+        elif self._EVENT_SESSION.match(self._raw):
+            self._match = self._EVENT_SESSION.match(self._raw)
+            self._family = "SIGNALING"
+            self._type = "EVENT_SESSION"
+            self._human_readable_log = "Event session requested."
+
+        self._is_valid_message = self._family == "SIGNALING"
+        self._message_type = self._type
+
+    @property
+    def nonce(self):
+        """Return the authentication nonce IF the message is a nonce message"""
+        if self.is_nonce():
+            return self._match.group(1)
+        else:
+            return None
+
+    @property
+    def sha_version(self):
+        """Return the authentication SHA version IF the message is a SHA challenge message"""
+        if self.is_sha():
+            return self._match.group(1)
+        else:
+            return None
+
+    def is_ack(self) -> bool:
+        return self._type == "ACK"
+
+    def is_nack(self) -> bool:
+        return self._type == "NACK"
+
+    def is_nonce(self) -> bool:
+        return self._type == "NONCE"
+
+    def is_sha(self) -> bool:
+        return self._type == "SHA-1" or self._type == "SHA-256"
+
+    def is_sha_1(self) -> bool:
+        return self._type == "SHA-1"
+
+    def is_sha_256(self) -> bool:
+        return self._type == "SHA-256"

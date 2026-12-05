@@ -1,23 +1,20 @@
 """ MyHOME integration. """
 
-import aiofiles
-import yaml
+from homeassistant.util.yaml import load_yaml
 
-from OWNd.message import OWNCommand, OWNGatewayCommand
+from .ownd.message import OWNCommand, OWNGatewayCommand
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr, entity_registry as er, config_validation as cv
-from homeassistant.const import CONF_MAC
+from homeassistant.helpers import device_registry as dr, config_validation as cv, service
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 
 from .const import (
     ATTR_GATEWAY,
     ATTR_MESSAGE,
     CONF_PLATFORMS,
     CONF_ENTITY,
-    CONF_ENTITIES,
-    CONF_GATEWAY,
     CONF_WORKER_COUNT,
     CONF_FILE_PATH,
     CONF_GENERATE_EVENTS,
@@ -26,6 +23,7 @@ from .const import (
 )
 from .validate import config_schema, format_mac
 from .gateway import MyHOMEGatewayHandler
+from .sensor import POWER_DURATION_SCHEMA, SERVICE_SEND_INSTANT_POWER
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ["light", "switch", "cover", "climate", "binary_sensor", "sensor"]
@@ -33,14 +31,22 @@ PLATFORMS = ["light", "switch", "cover", "climate", "binary_sensor", "sensor"]
 
 async def async_setup(hass, config):
     """Set up the MyHOME component."""
+    if DOMAIN in config:
+        LOGGER.error("configuration.yaml not supported for this component!")
+        return False
+
     hass.data[DOMAIN] = {}
 
-    if DOMAIN not in config:
-        return True
-
-    LOGGER.error("configuration.yaml not supported for this component!")
-
-    return False
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_SEND_INSTANT_POWER,
+        entity_domain="sensor",
+        entity_device_classes={"power"},
+        schema=POWER_DURATION_SCHEMA,
+        func="start_sending_instant_power",
+    )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -59,8 +65,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     )
 
     try:
-        async with aiofiles.open(_config_file_path, mode="r") as yaml_file:
-            _validated_config = config_schema(yaml.safe_load(await yaml_file.read()))
+        _validated_config = config_schema(
+            await hass.async_add_executor_job(load_yaml, _config_file_path)
+        )
     except FileNotFoundError:
         LOGGER.error(f"Configartion file '{_config_file_path}' is not present!")
         return False
@@ -72,13 +79,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     else:
         return False
 
-    # Migrating the config entry's unique_id if it was not formated to the recommended hass standard
-    if entry.unique_id != dr.format_mac(entry.unique_id):
-        hass.config_entries.async_update_entry(
-            entry, unique_id=dr.format_mac(entry.unique_id)
-        )
-        LOGGER.warning("Migrating config entry unique_id to %s", entry.unique_id)
-
     hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY] = MyHOMEGatewayHandler(
         hass=hass, config_entry=entry, generate_events=_generate_events
     )
@@ -87,8 +87,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         tests_results = await hass.data[DOMAIN][entry.data[CONF_MAC]][
             CONF_ENTITY
         ].test()
-    except OSError as ose:
-        _gateway_handler = hass.data[DOMAIN].pop(CONF_GATEWAY)
+    except (OSError, EOFError) as ose:
+        _gateway_handler = hass.data[DOMAIN][entry.data[CONF_MAC]].pop(CONF_ENTITY)
         _host = _gateway_handler.gateway.host
         raise ConfigEntryNotReady(
             f"Gateway cannot be reached at {_host}, make sure its address is correct."
@@ -99,13 +99,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             tests_results["Message"] == "password_error"
             or tests_results["Message"] == "password_required"
         ):
-            hass.async_create_task(
-                hass.config_entries.flow.async_init(
-                    DOMAIN,
-                    context={"source": SOURCE_REAUTH},
-                    data=entry.data,
-                )
-            )
+            entry.async_start_reauth(hass)
         del hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY]
         return False
 
@@ -115,7 +109,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         else 1
     )
 
-    entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
 
     manufacturer_value = hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY].manufacturer
@@ -127,7 +120,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         sw_version_value = sw_version_value[0]  # Si es un dict o lista solo da el primer valor, sino el valor.
     
     
-    gateway_device_entry = device_registry.async_get_or_create(
+    device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         connections={(dr.CONNECTION_NETWORK_MAC, entry.data[CONF_MAC])},
         identifiers={
@@ -155,56 +148,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
         )
 
-    # Pruning lose entities and devices from the registry
-    entity_entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
-
-    entities_to_be_removed = []
-    devices_to_be_removed = [
-        device_entry.id
-        for device_entry in dr.async_entries_for_config_entry(device_registry, entry.entry_id)
-    ]
-
-    configured_entities = []
-
-    for _platform in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS].keys():
-        for _device in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS][
-            _platform
-        ].keys():
-            for _entity_name in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS][
-                _platform
-            ][_device][CONF_ENTITIES]:
-                if _entity_name != _platform:
-                    configured_entities.append(
-                        f"{entry.data[CONF_MAC]}-{_device}-{_entity_name}"
-                    )  # extrapolating _attr_unique_id out of the entity's place in the config data structure
-                else:
-                    configured_entities.append(
-                        f"{entry.data[CONF_MAC]}-{_device}"
-                    )  # extrapolating _attr_unique_id out of the entity's place in the config data structure
-
-    for entity_entry in entity_entries:
-        if entity_entry.unique_id in configured_entities:
-            if entity_entry.device_id in devices_to_be_removed:
-                devices_to_be_removed.remove(entity_entry.device_id)
-            continue
-        entities_to_be_removed.append(entity_entry.entity_id)
-
-    for enity_id in entities_to_be_removed:
-        entity_registry.async_remove(enity_id)
-
-    if gateway_device_entry.id in devices_to_be_removed:
-        devices_to_be_removed.remove(gateway_device_entry.id)
-
-    for device_id in devices_to_be_removed:
-        if (
-            len(
-                er.async_entries_for_device(
-                    entity_registry, device_id, include_disabled_entities=True
-                )
-            )
-            == 0
-        ):
-            device_registry.async_remove_device(device_id)
+    # Keep registry records across upgrades, disabled entities and partial YAML.
+    # Removing a configured device is an explicit user action in Home Assistant.
 
     # Defining the services
     async def handle_sync_time(call):
@@ -223,8 +168,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 gateway = mac
         timezone = hass.config.as_dict()["time_zone"]
         if gateway in hass.data[DOMAIN]:
+            # pytz may load timezone data from disk on its first use.
+            command = await hass.async_add_executor_job(
+                OWNGatewayCommand.set_datetime_to_now, timezone
+            )
             await hass.data[DOMAIN][gateway][CONF_ENTITY].send(
-                OWNGatewayCommand.set_datetime_to_now(timezone)
+                command
             )
         else:
             LOGGER.error(
@@ -276,6 +225,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     hass.services.async_register(DOMAIN, "send_message", handle_send_message)
 
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+
+    async def async_stop(event):
+        await hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY].close_listener()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, async_stop))
+
     return True
 
 
@@ -284,13 +240,23 @@ async def async_unload_entry(hass, entry):
 
     LOGGER.info("Unloading MyHome entry.")
 
-    for platform in hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS].keys():
-        await hass.config_entries.async_forward_entry_unload(entry, platform)
+    gateway_data = hass.data[DOMAIN][entry.data[CONF_MAC]]
+    if not await hass.config_entries.async_unload_platforms(
+        entry, tuple(gateway_data[CONF_PLATFORMS])
+    ):
+        return False
 
-    hass.services.async_remove(DOMAIN, "sync_time")
-    hass.services.async_remove(DOMAIN, "send_message")
+    await gateway_data[CONF_ENTITY].close_listener()
 
-    gateway_handler = hass.data[DOMAIN][entry.data[CONF_MAC]].pop(CONF_ENTITY)
     del hass.data[DOMAIN][entry.data[CONF_MAC]]
 
-    return await gateway_handler.close_listener()
+    if not hass.data[DOMAIN]:
+        hass.services.async_remove(DOMAIN, "sync_time")
+        hass.services.async_remove(DOMAIN, "send_message")
+
+    return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry):
+    """Apply data and options changes after they have been saved."""
+    await hass.config_entries.async_reload(entry.entry_id)
