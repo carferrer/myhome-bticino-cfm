@@ -1,0 +1,23 @@
+name: Cancel superseded identity review runs
+on:
+  push:
+    branches: [fix/ha-2026-11-12-compatibility]
+    paths: [.github/workflows/review-cleanup.yml]
+permissions:
+  actions: write
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Cancel the two superseded test runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for run in 47474428669 47474425352; do
+            head=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)
+            if [ "$head" = "4dfa648873e93ff0834330f74c631cb5489dfd25" ]; then
+              gh api --method POST "repos/$GH_REPO/actions/runs/$run/cancel"
+            fi
+          done
