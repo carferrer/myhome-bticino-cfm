@@ -27,7 +27,7 @@
         "github-actions"
       ],
       "matchPackageNames": [
-        "python"
+        "actions/python-versions"
       ],
       "matchUpdateTypes": [
         "minor",
