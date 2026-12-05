@@ -21,20 +21,22 @@ jobs:
           args: check --output-format=github custom_components/myhome tests
 
   pytest:
-    name: Home Assistant ${{ matrix.homeassistant }}
+    name: Home Assistant ${{ matrix.homeassistant }} / Python ${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         homeassistant: ["2026.11.0", "2026.12.0"]
+        # 3.14 is the HA baseline; 3.15 adds forward compatibility coverage.
+        python: ["3.14", "3.15"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
       - name: Install Home Assistant and test dependencies
         env:
           HA_VERSION: ${{ matrix.homeassistant }}
