@@ -55,6 +55,7 @@ def handler(config_entry):
 async def prepare(hass, config_entry):
     hass.config_entries = ConfigEntries(hass, {})
     hass.config_entries._entries[config_entry.entry_id] = config_entry
+    dr.async_setup(hass)
     await dr.async_load(hass)
     await er.async_load(hass)
     await myhome.async_setup(hass, {})
@@ -109,6 +110,19 @@ async def test_all_platform_identity_contracts_and_custom_registry_names(tmp_pat
             *(("button", f"{device}-{action}") for device in ("1-11#4#00", "1-23", "2-31") for action in ("disable", "enable")),
         }
         assert {(p, e.unique_id.removeprefix(MAC + "-")) for p, e in entities} == expected
+        names = {
+            "1-11#4#00": "Luz", "1-23": None, "2-31": None, "4-3": None,
+            "25-31-door": "Door", "9-1-motion": "Motion", "1-12-motion": "Motion",
+            "18-51-power": "Potencia Power", "4-2-temperature": "Temperatura Temperature",
+            "1-11-illuminance": "Iluminación Illuminance",
+        }
+        for where, name in (("51", "Potencia"), ("71", "Energía")):
+            for period, suffix in (("daily", "Energy (today)"), ("monthly", "Energy (current month)"), ("total", "Energy")):
+                names[f"18-{where}-{period}-energy"] = f"{name} {suffix}"
+        for device in ("1-11#4#00", "1-23", "2-31"):
+            names[f"{device}-disable"] = "Lock"
+            names[f"{device}-enable"] = "Unlock"
+        assert {e.unique_id.removeprefix(MAC + "-"): e.name for _, e in entities} == names
         for index, (platform, entity) in enumerate(entities):
             registered = register(hass, config_entry, platform, entity)
             er.async_get(hass).async_update_entity(registered.entity_id,
@@ -208,3 +222,43 @@ async def test_discovery_matches_existing_gateway_without_migrating_id(stored_id
     assert await flow._async_set_gateway_unique_id("000350010C37") is existing
     flow.async_set_unique_id.assert_awaited_once_with(stored_id, raise_on_progress=False)
     assert existing.unique_id == stored_id
+
+
+@pytest.mark.asyncio
+async def test_ssdp_refresh_does_not_replace_gateway_names():
+    from homeassistant.data_entry_flow import AbortFlow
+    flow = config_flow.MyhomeFlowHandler()
+    existing = SimpleNamespace(unique_id="gateway-personal", data={CONF_MAC: MAC, "name": "F452"})
+    flow._async_current_entries = Mock(return_value=[existing])
+    flow.async_set_unique_id = AsyncMock(return_value=existing)
+    flow._abort_if_unique_id_configured = Mock(side_effect=AbortFlow("already_configured"))
+    discovery = SimpleNamespace(upnp={"serialNumber": MAC, "modelName": "New model", "friendlyName": "New name"},
+        ssdp_st="test", ssdp_location="http://192.0.2.1/description.xml", ssdp_headers={"_host": "192.0.2.1"})
+    with pytest.raises(AbortFlow):
+        await flow.async_step_ssdp(discovery)
+    updates = flow._abort_if_unique_id_configured.call_args.kwargs["updates"]
+    assert not {"name", "friendly_name", "mac", "unique_id"} & updates.keys()
+    assert updates["host"] == "192.0.2.1"
+    assert existing.data["name"] == "F452"
+
+
+@pytest.mark.asyncio
+async def test_successful_reauth_preserves_stored_mac_and_entry_id():
+    flow = config_flow.MyhomeFlowHandler()
+    existing = SimpleNamespace(entry_id="existing", unique_id="personal-id", options={},
+        data={CONF_MAC: "000350010C37", "id": "original-id"})
+    flow._existing_entry = existing
+    flow.gateway_handler = config_flow.OWNGateway({"address": "192.0.2.1", "port": 20000,
+        "serialNumber": MAC, "modelName": "F452", "password": "new"})
+    flow.context = {}
+    flow.hass = Mock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+    flow.async_abort = Mock(return_value="updated")
+    with patch.object(config_flow.OWNSession, "test_gateway", AsyncMock(return_value={"Success": True})):
+        assert await flow.async_step_test_connection() == "updated"
+    call = flow.hass.config_entries.async_update_entry.call_args
+    assert call.args == (existing,)
+    assert call.kwargs["data"][CONF_MAC] == "000350010C37"
+    assert call.kwargs["data"]["id"] == "original-id"
+    assert not {"unique_id", "title"} & call.kwargs.keys()
+    flow.hass.config_entries.async_reload.assert_awaited_once_with("existing")
