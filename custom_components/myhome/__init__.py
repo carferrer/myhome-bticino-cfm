@@ -23,6 +23,7 @@ from .const import (
 )
 from .validate import config_schema, format_mac
 from .gateway import MyHOMEGatewayHandler
+from .sensor import POWER_DURATION_SCHEMA, SERVICE_SEND_INSTANT_POWER
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ["light", "switch", "cover", "climate", "binary_sensor", "sensor"]
@@ -35,7 +36,6 @@ async def async_setup(hass, config):
         return False
 
     hass.data[DOMAIN] = {}
-    from .sensor import POWER_DURATION_SCHEMA, SERVICE_SEND_INSTANT_POWER
 
     service.async_register_platform_entity_service(
         hass,
@@ -168,8 +168,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 gateway = mac
         timezone = hass.config.as_dict()["time_zone"]
         if gateway in hass.data[DOMAIN]:
+            # pytz may load timezone data from disk on its first use.
+            command = await hass.async_add_executor_job(
+                OWNGatewayCommand.set_datetime_to_now, timezone
+            )
             await hass.data[DOMAIN][gateway][CONF_ENTITY].send(
-                OWNGatewayCommand.set_datetime_to_now(timezone)
+                command
             )
         else:
             LOGGER.error(

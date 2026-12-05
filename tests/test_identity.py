@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 import importlib
+import threading
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -168,6 +169,36 @@ async def test_setup_reload_never_prunes_or_changes_entry_identity(tmp_path, leg
                 assert snapshot(hass) == before
                 assert await myhome.async_unload_entry(hass, config_entry)
                 assert snapshot(hass) == before
+    finally:
+        await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_sync_time_builds_command_outside_event_loop(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    config_entry = entry()
+    gateway = handler(config_entry)
+    gateway.send = AsyncMock()
+    loop_thread = threading.get_ident()
+    command = object()
+
+    def build_command(time_zone):
+        assert threading.get_ident() != loop_thread
+        assert time_zone == hass.config.time_zone
+        return command
+
+    try:
+        await prepare(hass, config_entry)
+        with patch.object(myhome, "load_yaml", return_value={"test": {"mac": MAC}}), \
+             patch.object(myhome, "MyHOMEGatewayHandler", return_value=gateway), \
+             patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()), \
+             patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)), \
+             patch.object(myhome.OWNGatewayCommand, "set_datetime_to_now", side_effect=build_command) as build:
+            assert await myhome.async_setup_entry(hass, config_entry)
+            await hass.services.async_call(DOMAIN, "sync_time", {}, blocking=True)
+            build.assert_called_once()
+            gateway.send.assert_awaited_once_with(command)
+            assert await myhome.async_unload_entry(hass, config_entry)
     finally:
         await hass.async_stop()
 
