@@ -83,6 +83,14 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
         self.discovered_gateways: Optional[Dict[str, OWNGateway]] = None
         self._existing_entry: ConfigEntry = None
 
+    async def _async_set_gateway_unique_id(self, mac):
+        """Match stored MACs without migrating existing config-entry IDs."""
+        normalized = dr.format_mac(mac)
+        for entry in self._async_current_entries(include_ignore=False):
+            if entry.unique_id is not None and dr.format_mac(entry.data.get(CONF_MAC, "")) == normalized:
+                return await self.async_set_unique_id(entry.unique_id, raise_on_progress=False)
+        return await self.async_set_unique_id(normalized, raise_on_progress=False)
+
     async def async_step_user(self, user_input=None):
         """Handle a flow initialized by the user."""
 
@@ -92,10 +100,8 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None and self.discovered_gateways is not None and user_input["serial"] in self.discovered_gateways:
             self.gateway_handler = await OWNGateway.build_from_discovery_info(self.discovered_gateways[user_input["serial"]])
-            await self.async_set_unique_id(
-                dr.format_mac(self.gateway_handler.serial),
-                raise_on_progress=False,
-            )
+            await self._async_set_gateway_unique_id(self.gateway_handler.serial)
+            self._abort_if_unique_id_configured()
             # We pass user input to link so it will attempt to link right away
             return await self.async_step_test_connection()
 
@@ -109,7 +115,7 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             local_gateways = []
 
         # Find already configured hosts
-        already_configured = self._async_current_ids(False)
+        already_configured = {dr.format_mac(value) for value in self._async_current_ids(False) if value}
         valid_gateways = []
         for gateway in local_gateways:
             try:
@@ -164,7 +170,7 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
                 user_input["modelNumber"] = None
                 user_input["UDN"] = None
                 self.gateway_handler = OWNGateway(user_input)
-                await self.async_set_unique_id(user_input["serialNumber"], raise_on_progress=False)
+                await self._async_set_gateway_unique_id(user_input["serialNumber"])
                 self._abort_if_unique_id_configured()
                 return await self.async_step_test_connection()
 
@@ -368,12 +374,10 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
         _discovery_info["port"] = 20000
 
         gateway = await OWNGateway.build_from_discovery_info(_discovery_info)
-        await self.async_set_unique_id(dr.format_mac(gateway.unique_id))
+        await self._async_set_gateway_unique_id(gateway.unique_id)
         LOGGER.info("Found gateway: %s", gateway.address)
         updatable = {
             CONF_HOST: gateway.address,
-            CONF_NAME: gateway.model_name,
-            CONF_FRIENDLY_NAME: gateway.friendly_name,
             CONF_UDN: gateway.udn,
             CONF_FIRMWARE: gateway.firmware,
         }

@@ -102,6 +102,7 @@ async def test_discovery_ignores_invalid_gateway_identity():
 @pytest.mark.asyncio
 async def test_manual_input_can_be_corrected_after_error():
     flow = config_flow.MyhomeFlowHandler()
+    flow._async_current_entries = Mock(return_value=[])
     flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
     flow.async_set_unique_id = AsyncMock()
     flow._abort_if_unique_id_configured = Mock()

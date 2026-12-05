@@ -11,11 +11,12 @@ import pytest
 pytest.importorskip("homeassistant", reason="Registry tests run in the HA CI matrix")
 
 from homeassistant.config_entries import ConfigEntries, ConfigEntry
+from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from custom_components import myhome
 from custom_components.myhome import config_flow, sensor, validate
-from custom_components.myhome.const import CONF_ENTITY, CONF_MAC, CONF_PLATFORMS, DOMAIN
+from custom_components.myhome.const import CONF_ENTITY, CONF_PLATFORMS, DOMAIN
 
 MAC = "00:03:50:01:0c:37"
 CONFIG = {"test": {"mac": MAC,
@@ -195,3 +196,15 @@ async def test_reauth_uses_existing_entry_instead_of_normalizing_unique_id():
     assert flow._existing_entry is config_entry
     flow.async_set_unique_id.assert_not_called()
     assert config_entry.unique_id == "000350010C37"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_id", [MAC, "000350010C37", "gateway-personal"])
+async def test_discovery_matches_existing_gateway_without_migrating_id(stored_id):
+    flow = config_flow.MyhomeFlowHandler()
+    existing = SimpleNamespace(unique_id=stored_id, data={CONF_MAC: MAC})
+    flow._async_current_entries = Mock(return_value=[existing])
+    flow.async_set_unique_id = AsyncMock(return_value=existing)
+    assert await flow._async_set_gateway_unique_id("000350010C37") is existing
+    flow.async_set_unique_id.assert_awaited_once_with(stored_id, raise_on_progress=False)
+    assert existing.unique_id == stored_id
