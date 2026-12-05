@@ -255,8 +255,9 @@ async def test_successful_reauth_preserves_stored_mac_and_entry_id():
     flow.hass = Mock()
     flow.hass.config_entries.async_reload = AsyncMock()
     flow.async_abort = Mock(return_value="updated")
-    with patch.object(config_flow.OWNSession, "test_gateway", AsyncMock(return_value={"Success": True})):
+    with patch.object(config_flow.OWNSession, "test_connection", AsyncMock(return_value={"Success": True})):
         assert await flow.async_step_test_connection() == "updated"
+    flow.async_abort.assert_called_once_with(reason="reauth_successful")
     call = flow.hass.config_entries.async_update_entry.call_args
     assert call.args == (existing,)
     assert call.kwargs["data"][CONF_MAC] == "000350010C37"
