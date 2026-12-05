@@ -10,7 +10,7 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/carferrer/myhome-bticino-cfm/issues",
   "requirements": [
-    "python-dateutil==2.9.0.post0",
+    "python-dateutil==4.0.0",
     "pytz==2026.6"
   ],
   "ssdp": [
