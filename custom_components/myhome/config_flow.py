@@ -195,7 +195,7 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(self, config: dict = None):
         """Perform reauth upon an authentication error."""
 
-        self._existing_entry = await self.async_set_unique_id(config[CONF_MAC])
+        self._existing_entry = self._get_reauth_entry()
 
         self.gateway_handler = MyHOMEGatewayHandler(hass=self.hass, config_entry=self._existing_entry).gateway
 
@@ -266,6 +266,9 @@ class MyhomeFlowHandler(ConfigFlow, domain=DOMAIN):
             }
 
             if self._existing_entry:
+                # Authentication refreshes credentials, not the gateway identity.
+                _new_entry_data[CONF_MAC] = self._existing_entry.data[CONF_MAC]
+                _new_entry_data[CONF_ID] = self._existing_entry.data.get(CONF_ID, self._existing_entry.data[CONF_MAC])
                 self.hass.config_entries.async_update_entry(
                     self._existing_entry,
                     data=_new_entry_data,

@@ -91,23 +91,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 _configured_sensors[_sensor][CONF_DEVICE_CLASS]
                 == SensorDeviceClass.POWER
             ):
-                ent_reg = er.async_get(hass)
-                existing_entity_id = ent_reg.async_get_entity_id(
-                    "sensor", DOMAIN, _sensor
-                )
-                if existing_entity_id is not None:
-                    LOGGER.warning(
-                        "Sensor %s: %s will be migrated to %s-%s",
-                        _sensor,
-                        existing_entity_id,
-                        _sensor,
-                        SensorDeviceClass.POWER,
-                    )
-                    ent_reg.async_update_entity(
-                        entity_id=existing_entity_id,
-                        new_unique_id=f"{_sensor}-{SensorDeviceClass.POWER}",
-                    )
-
                 _sensors.append(
                     MyHOMEPowerSensor(
                         hass=hass,
@@ -123,6 +106,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                         ],
                     )
                 )
+                # Reuse an older registry ID instead of rewriting it during setup.
+                power = _sensors[-1]
+                ent_reg = er.async_get(hass)
+                if ent_reg.async_get_entity_id(PLATFORM, DOMAIN, power.unique_id) is None:
+                    for legacy_id in (f"{config_entry.data[CONF_MAC]}-{_sensor}", _sensor, f"{_sensor}-power"):
+                        entity_id = ent_reg.async_get_entity_id(PLATFORM, DOMAIN, legacy_id)
+                        if entity_id is not None and ent_reg.async_get(entity_id).config_entry_id == config_entry.entry_id:
+                            power._attr_unique_id = legacy_id
+                            break
                 _required_entities.remove(SensorDeviceClass.POWER)
 
             for entity_specific_id in _required_entities:

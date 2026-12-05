@@ -205,18 +205,6 @@ async def test_unload_respects_platform_failure_and_other_gateways(success):
     assert handler.close_listener.await_count == int(success)
 
 
-def test_disabled_entities_are_kept_without_runtime_instances():
-    configured = validate.config_schema({"test": {"mac": MAC,
-        "light": {"lamp": {"where": "11", "name": "Lamp"}},
-        "binary_sensor": {"door": {"where": "31", "name": "Door", "class": "door"}},
-        "sensor": {"temperature": {"where": "2", "name": "Temperature", "class": "temperature"}},
-    }})
-    ids = myhome.configured_entity_ids(MAC, configured[MAC][CONF_PLATFORMS])
-    assert ids == {f"{MAC}-{suffix}" for suffix in [
-        "1-11", "1-11-disable", "1-11-enable", "25-31-door", "4-2-temperature",
-    ]}
-
-
 @pytest.mark.parametrize("interface", ["0", "1", "9", "00", "10", "15"])
 def test_bus_interface_accepts_full_documented_range(interface):
     assert validate.BusInterface()(interface) == interface

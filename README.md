@@ -29,6 +29,12 @@ Authentication failures wait 60 seconds between attempts. Unloading the
 integration cancels pending connections and retries. Commands whose confirmation
 was lost are not replayed automatically, since the gateway may have executed them.
 
+Upgrades and reloads retain existing registry identifiers, entity IDs and names,
+including user customizations and disabled entities. Startup does not delete
+registry entries absent from the YAML or rewrite legacy identifiers. Removing a
+device from YAML leaves its registry records available for explicit cleanup in
+Home Assistant. Keep the existing configuration entry and YAML when upgrading.
+
 ## BEWARE
 
 If you've been using this integration in version 0.8 and prior, configuration structure has changed and you need to create and populate the appropriate config file. See below for instructions.

@@ -4,10 +4,10 @@ from homeassistant.util.yaml import load_yaml
 
 from .ownd.message import OWNCommand, OWNGatewayCommand
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr, entity_registry as er, config_validation as cv, service
+from homeassistant.helpers import device_registry as dr, config_validation as cv, service
 from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 
 from .const import (
@@ -19,7 +19,6 @@ from .const import (
     CONF_WORKER_COUNT,
     CONF_FILE_PATH,
     CONF_GENERATE_EVENTS,
-    CONF_DEVICE_CLASS,
     DOMAIN,
     LOGGER,
 )
@@ -28,26 +27,6 @@ from .gateway import MyHOMEGatewayHandler
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ["light", "switch", "cover", "climate", "binary_sensor", "sensor"]
-
-
-def configured_entity_ids(mac, platforms):
-    """Include configured entities even when HA has disabled their runtime objects."""
-    result = set()
-    for platform, devices in platforms.items():
-        for device_id, config in devices.items():
-            if platform == "button":
-                suffixes = ["disable", "enable"]
-            elif platform == "sensor" and config[CONF_DEVICE_CLASS] in ("power", "energy"):
-                suffixes = ["daily-energy", "monthly-energy", "total-energy"]
-                if config[CONF_DEVICE_CLASS] == "power":
-                    suffixes.append("power")
-            elif platform in ("sensor", "binary_sensor"):
-                suffixes = [config[CONF_DEVICE_CLASS]]
-            else:
-                suffixes = [None]
-            for suffix in suffixes:
-                result.add(f"{mac}-{device_id}-{suffix}" if suffix else f"{mac}-{device_id}")
-    return result
 
 
 async def async_setup(hass, config):
@@ -101,13 +80,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     else:
         return False
 
-    # Migrating the config entry's unique_id if it was not formated to the recommended hass standard
-    if entry.unique_id != dr.format_mac(entry.unique_id):
-        hass.config_entries.async_update_entry(
-            entry, unique_id=dr.format_mac(entry.unique_id)
-        )
-        LOGGER.warning("Migrating config entry unique_id to %s", entry.unique_id)
-
     hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY] = MyHOMEGatewayHandler(
         hass=hass, config_entry=entry, generate_events=_generate_events
     )
@@ -128,13 +100,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             tests_results["Message"] == "password_error"
             or tests_results["Message"] == "password_required"
         ):
-            hass.async_create_task(
-                hass.config_entries.flow.async_init(
-                    DOMAIN,
-                    context={"source": SOURCE_REAUTH},
-                    data=entry.data,
-                )
-            )
+            entry.async_start_reauth(hass)
         del hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY]
         return False
 
@@ -144,7 +110,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         else 1
     )
 
-    entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
 
     manufacturer_value = hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_ENTITY].manufacturer
@@ -156,7 +121,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         sw_version_value = sw_version_value[0]  # Si es un dict o lista solo da el primer valor, sino el valor.
     
     
-    gateway_device_entry = device_registry.async_get_or_create(
+    device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         connections={(dr.CONNECTION_NETWORK_MAC, entry.data[CONF_MAC])},
         identifiers={
@@ -184,42 +149,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
         )
 
-    # Pruning lose entities and devices from the registry
-    entity_entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
-
-    entities_to_be_removed = []
-    devices_to_be_removed = [
-        device_entry.id
-        for device_entry in dr.async_entries_for_config_entry(device_registry, entry.entry_id)
-    ]
-
-    configured_entities = configured_entity_ids(
-        entry.data[CONF_MAC], hass.data[DOMAIN][entry.data[CONF_MAC]][CONF_PLATFORMS]
-    )
-
-    for entity_entry in entity_entries:
-        if entity_entry.unique_id in configured_entities:
-            if entity_entry.device_id in devices_to_be_removed:
-                devices_to_be_removed.remove(entity_entry.device_id)
-            continue
-        entities_to_be_removed.append(entity_entry.entity_id)
-
-    for enity_id in entities_to_be_removed:
-        entity_registry.async_remove(enity_id)
-
-    if gateway_device_entry.id in devices_to_be_removed:
-        devices_to_be_removed.remove(gateway_device_entry.id)
-
-    for device_id in devices_to_be_removed:
-        if (
-            len(
-                er.async_entries_for_device(
-                    entity_registry, device_id, include_disabled_entities=True
-                )
-            )
-            == 0
-        ):
-            device_registry.async_remove_device(device_id)
+    # Keep registry records across upgrades, disabled entities and partial YAML.
+    # Removing a configured device is an explicit user action in Home Assistant.
 
     # Defining the services
     async def handle_sync_time(call):
