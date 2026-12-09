@@ -28,7 +28,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.components.climate import DOMAIN as CLIMATE
 
-from .ownd.connection import OWNSession, OWNEventSession, OWNCommandSession, OWNGateway
+from .ownd.connection import OWNSession, OWNEventSession, OWNCommandSession, OWNCommandNotSent, OWNGateway
 from .ownd.message import (
     OWNMessage,
     OWNLightingEvent,
@@ -421,13 +421,25 @@ class MyHOMEGatewayHandler:
                     worker_id,
                 )
                 try:
-                    await _command_session.send(message=task["message"], is_status_request=task["is_status_request"])
+                    retry_delay = 0
+                    while True:
+                        try:
+                            await _command_session.send(message=task["message"], is_status_request=task["is_status_request"])
+                            break
+                        except OWNCommandNotSent:
+                            # Keep this queue item in place. No bytes were written,
+                            # so reconnecting and sending it cannot duplicate it.
+                            LOGGER.info("%s Command connection closed before write; reconnecting", self.log_id)
+                            if retry_delay:
+                                await asyncio.sleep(retry_delay)
+                            retry_delay = min(retry_delay * 2 or 1, 60)
+                            await self._connect_session(_command_session)
                 except (OSError, EOFError, ValueError, UnicodeError) as err:
                     # The gateway may have executed the command before the ACK was
                     # lost. Do not replay it; reconnect for subsequent commands.
                     connected = False
                     await self._close_session(_command_session)
-                    LOGGER.warning("%s Command outcome unknown (%s); reconnecting without replay", self.log_id, type(err).__name__)
+                    LOGGER.warning("%s Command `%s` outcome unknown (%s); reconnecting without replay", self.log_id, task["message"], type(err).__name__)
                 finally:
                     self.send_buffer.task_done()
         finally:

@@ -13,7 +13,7 @@ def session(cls=c.OWNSession, frames=(), password="12345"):
     for frame in frames:
         reader.feed_data(frame.encode())
     reader.feed_eof()
-    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock(), is_closing=Mock(return_value=False))
     result._stream_reader, result._stream_writer = reader, writer
     return result, reader, writer
 
@@ -123,6 +123,9 @@ async def test_concurrent_commands_have_one_reader():
 @pytest.mark.asyncio
 async def test_eof_closes_and_never_replays():
     s, _, writer = session(c.OWNCommandSession)
+    # The peer disappears AFTER the command is written: delivery is uncertain.
+    s._stream_reader = asyncio.StreamReader()
+    writer.write.side_effect = lambda _: s._stream_reader.feed_eof()
     with pytest.raises(EOFError):
         await s.send("*1*1*11##")
     writer.write.assert_called_once()
