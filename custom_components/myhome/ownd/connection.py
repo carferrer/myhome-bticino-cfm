@@ -12,6 +12,10 @@ from .discovery import find_gateways, get_gateway, get_port
 from .message import OWNMessage, OWNSignaling
 
 
+class OWNCommandNotSent(ConnectionError):
+    """The connection was unusable before writing any byte of this command."""
+
+
 class OWNGateway:
     def __init__(self, discovery_info: dict):
         # Attributes potentially provided by user
@@ -515,6 +519,17 @@ class OWNCommandSession(OWNSession):
             raise ValueError("Expected one valid OpenWebNet command")
         async with self._command_lock:
             try:
+                # Check after acquiring the lock: a preceding command or an idle
+                # peer may have closed the stream while this sender was waiting.
+                # There is no await between this check and the first write.
+                if (
+                    self._stream_reader is None
+                    or self._stream_writer is None
+                    or self._stream_reader.at_eof()
+                    or self._stream_reader.exception() is not None
+                    or self._stream_writer.is_closing()
+                ):
+                    raise OWNCommandNotSent("Command connection closed before write")
                 return await self._send(message, is_status_request)
             except (OSError, EOFError, ValueError, UnicodeError, asyncio.CancelledError):
                 await self.close()

@@ -16,8 +16,8 @@ from test_compatibility import make_handler
 
 def make_session(cls=connection.OWNSession):
     session = cls(gateway=SimpleNamespace(address="192.0.2.1", port=20000, log_id="test"))
-    reader = SimpleNamespace(readuntil=AsyncMock())
-    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+    reader = SimpleNamespace(readuntil=AsyncMock(), at_eof=Mock(return_value=False), exception=Mock(return_value=None))
+    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock(), is_closing=Mock(return_value=False))
     return session, reader, writer
 
 

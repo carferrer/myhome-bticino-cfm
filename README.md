@@ -28,6 +28,10 @@ Connection failures are retried with a delay increasing from 1 to 60 seconds.
 Authentication failures wait 60 seconds between attempts. Unloading the
 integration cancels pending connections and retries. Commands whose confirmation
 was lost are not replayed automatically, since the gateway may have executed them.
+If the connection is already closed before a command is written, that command is
+retained while reconnecting and sent before the worker takes its next queued item.
+The check cannot eliminate a connection loss that occurs during or after writing;
+those commands still have an uncertain outcome and are not replayed.
 
 Upgrades and reloads retain existing registry identifiers, entity IDs and names,
 including user customizations and disabled entities. Startup does not delete
