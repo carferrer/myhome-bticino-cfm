@@ -55,3 +55,11 @@ If you've been using this integration in version 0.8 and prior, configuration st
 
 Please find the [configuration](https://github.com/anotherjulien/MyHOME/wiki/Configuration) on the project's wiki!  
 [Advanced uses](https://github.com/anotherjulien/MyHOME/wiki/Advanced-uses) are also listed in the wiki.
+
+## Release versioning
+
+For releases after `2026.12.02`, use the publication date in Europe/Madrid as
+`YYYY.MM.DD` for both the Git tag and `manifest.json` version. The first release
+of a day has no suffix; further releases that day use `YYYY.MM.DD.01`,
+`YYYY.MM.DD.02`, and so on. For example: `2026.12.09`, `2026.12.09.01`.
+Previously published versions keep their existing tags.
